@@ -34,26 +34,56 @@ class SheetSync_Rate_Limiter {
 	}
 
 	private function acquire( string $bucket, int $limit, int $cost ): void {
-		$minute    = gmdate( 'YmdHi' );
-		$scope     = null !== $this->connection_id ? (string) (int) $this->connection_id : 'global';
-		$cache_key = 'sheetsync_rl_' . $bucket . '_' . $scope . '_' . $minute;
-		$ttl       = 70;
+		$scope = null !== $this->connection_id ? (string) (int) $this->connection_id : 'global';
+		$key   = 'google_' . $bucket . '_' . $scope;
 
-		$count = wp_cache_get( $cache_key, 'sheetsync_rate_limit', false, $found );
-		if ( ! $found ) {
-			$count = (int) get_transient( $cache_key );
-		}
-
-		$count += $cost;
+		$count = $this->atomic_increment( $key, $cost, 60 );
 
 		if ( $count > $limit ) {
 			throw new SheetSync_Rate_Limit_Exception(
 				__( 'Google Sheets API rate limit reached. Retrying shortly.', 'sheetsync-for-woocommerce' )
 			);
 		}
+	}
 
-		wp_cache_set( $cache_key, $count, 'sheetsync_rate_limit', $ttl );
-		set_transient( $cache_key, $count, $ttl );
+	/**
+	 * FIX Security/Minor: the previous implementation read a cache/transient count, added
+	 * $cost in PHP, then wrote it back — a read-then-write race where two concurrent
+	 * requests could both read the same starting count and lose one increment, letting
+	 * combined usage slip past the intended per-minute limit under concurrency. Reuses the
+	 * same atomic INSERT...ON DUPLICATE KEY UPDATE + LAST_INSERT_ID() pattern already used
+	 * for the REST API's own rate limiting (SheetSync_REST_API::check_rate_limit_bucket()),
+	 * against the same sheetsync_rate_limits table — no new table/migration needed.
+	 */
+	private function atomic_increment( string $key, int $cost, int $window_seconds ): int {
+		global $wpdb;
+
+		if ( ! class_exists( 'SheetSync_Schema', false ) ) {
+			return 0; // Fail open rather than block sync if the schema helper is unavailable.
+		}
+
+		$table     = SheetSync_Schema::table( 'rate_limits' );
+		$window_id = (int) floor( time() / $window_seconds );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		$result = $wpdb->query( $wpdb->prepare(
+			"INSERT INTO {$table} (rl_key, window_id, hit_count)
+				VALUES (%s, %d, %d)
+				ON DUPLICATE KEY UPDATE
+					hit_count = IF( window_id = VALUES(window_id), LAST_INSERT_ID(hit_count + VALUES(hit_count)), LAST_INSERT_ID(VALUES(hit_count)) ),
+					window_id = VALUES(window_id)",
+			$key,
+			$window_id,
+			$cost
+		) );
+
+		if ( false === $result ) {
+			// Fail open on a DB/table problem rather than blocking all sync traffic —
+			// matches the REST API rate limiter's own fallback behavior.
+			return 0;
+		}
+
+		return (int) $wpdb->get_var( 'SELECT LAST_INSERT_ID()' );
 	}
 }
 
