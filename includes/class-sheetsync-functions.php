@@ -1316,6 +1316,18 @@ if ( ! function_exists( 'sheetsync_sanitize_spreadsheet_cell' ) ) {
 	}
 }
 
+if ( ! function_exists( 'sheetsync_format_money_for_sheet' ) ) {
+	/**
+	 * FIX Code-smell: identical logic was duplicated across three Pro dashboard classes
+	 * (sales-dashboard, inventory-dashboard, bulk-order-export), each with their own private
+	 * sheet_money() method. Consolidated here; each class's method now delegates to this.
+	 */
+	function sheetsync_format_money_for_sheet( float $amount ): string {
+		$symbol = html_entity_decode( get_woocommerce_currency_symbol() );
+		return $symbol . number_format( $amount, 2 );
+	}
+}
+
 if ( ! function_exists( 'sheetsync_legacy_two_way_full_push' ) ) {
 	function sheetsync_legacy_two_way_full_push(): bool {
 		return (bool) get_option( 'sheetsync_legacy_two_way_full_push', false );

@@ -123,14 +123,18 @@ class SheetSync_Pro_Loader {
 			if ( file_exists( $path ) && ! class_exists( $class, false ) ) {
 				require_once $path;
 				if ( class_exists( $class, false ) ) {
-					if ( method_exists( $class, 'init' ) ) {
-						call_user_func( array( $class, 'init' ) );
-					} else {
-						try {
+					// FIX Code-smell: the init() path had no try/catch while the constructor
+					// path right below it did — a Throwable from any Pro class's init()
+					// would fatal the whole request, contradicting the stated "never let a
+					// Pro class fatal the site" intent that guard exists for.
+					try {
+						if ( method_exists( $class, 'init' ) ) {
+							call_user_func( array( $class, 'init' ) );
+						} else {
 							new $class();
-						} catch ( Throwable $e ) {
-							// Defensive: never let a Pro class fatal the whole request.
 						}
+					} catch ( Throwable $e ) {
+						// Defensive: never let a Pro class fatal the whole request.
 					}
 				}
 			}

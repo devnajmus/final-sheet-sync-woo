@@ -711,8 +711,7 @@ class SheetSync_Inventory_Dashboard {
     }
 
     private function sheet_money( float $amount ): string {
-        $sym = html_entity_decode( get_woocommerce_currency_symbol() );
-        return $sym . number_format( $amount, 2 );
+        return sheetsync_format_money_for_sheet( $amount );
     }
 
     public function export_to_sheets( string $spreadsheet_id, string $sheet_name, int $low_stock_threshold = 5 ): array {

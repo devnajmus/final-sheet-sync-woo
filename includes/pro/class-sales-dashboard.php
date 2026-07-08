@@ -2549,8 +2549,7 @@ class SheetSync_Sales_Dashboard {
      * Format a number as store currency for sheet export.
      */
     private function sheet_money( float $amount ): string {
-        $symbol = html_entity_decode( get_woocommerce_currency_symbol() );
-        return $symbol . number_format( $amount, 2 );
+        return sheetsync_format_money_for_sheet( $amount );
     }
 
     /**
