@@ -1,0 +1,85 @@
+/**
+ * Sync Reports — page-specific styles (Sub-phase 5.5).
+ * Shared base layout remains in admin-style.css.
+ */
+
+.sheetsync-reports-wrap .ss-reports-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 16px;
+    margin-bottom: 16px;
+    padding: 14px 16px;
+}
+
+.ss-reports-period-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    flex: 1;
+}
+
+.ss-reports-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+}
+
+.ss-reports-stat-card {
+    text-align: center;
+    padding: 16px 12px;
+}
+
+.ss-reports-stat-value {
+    display: block;
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 1.2;
+    color: #111827;
+}
+
+.ss-reports-stat-label {
+    display: block;
+    margin-top: 4px;
+    font-size: 12px;
+    color: #6b7280;
+}
+
+.ss-reports-stat-card--ok .ss-reports-stat-value { color: #059669; }
+.ss-reports-stat-card--warn .ss-reports-stat-value { color: #d97706; }
+.ss-reports-stat-card--error .ss-reports-stat-value { color: #dc2626; }
+
+.ss-reports-health-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.ss-reports-health-list li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.ss-health-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.ss-health-dot--ok { background: #059669; }
+.ss-health-dot--warn { background: #d97706; }
+
+.ss-reports-issues-list {
+    margin: 0;
+    padding-left: 18px;
+}
+
+.ss-reports-issues-list li {
+    margin-bottom: 10px;
+}

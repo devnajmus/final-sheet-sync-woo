@@ -1,0 +1,29 @@
+.ss-import-step h3 { margin-bottom: 12px; }
+.ss-progress-bar-wrap {
+    background: #e5e7eb;
+    border-radius: 8px;
+    height: 24px;
+    margin-bottom: 12px;
+    overflow: hidden;
+}
+.ss-progress-bar {
+    background: linear-gradient(90deg, #16a34a, #22c55e);
+    height: 100%;
+    border-radius: 8px;
+    transition: width 0.4s ease;
+}
+.ss-import-log {
+    max-height: 200px;
+    overflow-y: auto;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 10px;
+    font-size: 12px;
+    font-family: monospace;
+}
+.ss-import-log .log-ok   { color: #16a34a; }
+.ss-import-log .log-skip { color: #d97706; }
+.ss-import-log .log-err  { color: #dc2626; }
+#ss-header-mapping-table select { min-width: 200px; }
+#ss-header-mapping-table td { padding: 8px 12px; }
