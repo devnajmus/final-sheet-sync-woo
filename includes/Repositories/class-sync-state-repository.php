@@ -204,8 +204,18 @@ class SheetSync_Sync_State_Repository {
 		$expires = gmdate( 'Y-m-d H:i:s', time() + $ttl_seconds );
 
 		if ( $job_id > 0 ) {
+			// REGRESSION FIX: $wpdb->query() on an UPDATE returns rows CHANGED, not rows
+			// MATCHED. Two extend_lock() calls for the same job within the same
+			// wall-clock second (very common — the first call happens moments after
+			// acquire_lock() computed the same TTL) compute an identical lock_expires_at,
+			// making this a legitimate no-op update: the WHERE clause matches, but MySQL
+			// reports 0 rows affected because nothing actually changed. Treating that as
+			// "lock lost" (as this used to) cancelled every job on its very first tick.
+			// Always run the UPDATE (harmless as a no-op; still correctly scoped by
+			// current_job_id so it can't steal another job's lock), then verify real
+			// ownership with a direct SELECT rather than trusting the affected-rows count.
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery
-			$updated = $wpdb->query(
+			$wpdb->query(
 				$wpdb->prepare(
 					"UPDATE {$this->table}
 					SET lock_expires_at = %s, status = 'running'
@@ -215,7 +225,14 @@ class SheetSync_Sync_State_Repository {
 					$job_id
 				)
 			);
-			if ( ! $updated ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			$owner = $wpdb->get_var(
+				$wpdb->prepare(
+					"SELECT current_job_id FROM {$this->table} WHERE connection_id = %d",
+					$connection_id
+				)
+			);
+			if ( (int) $owner !== $job_id ) {
 				return false;
 			}
 		} else {

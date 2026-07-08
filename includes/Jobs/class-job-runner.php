@@ -56,7 +56,11 @@ class SheetSync_Job_Runner {
 		if ( ! $this->state->extend_lock( (int) $job->connection_id, $lock_ttl, $job_id ) ) {
 			// This job no longer owns the connection's lock (its TTL lapsed and a newer
 			// run took over) — stop immediately instead of writing alongside that run.
+			// release_lock() here is scoped by current_job_id = $job_id, so if another
+			// job now legitimately owns the lock this is a safe no-op (it won't touch
+			// that job's lock) — it only matters for cleaning up this job's own state.
 			$this->jobs->cancel( $job_id );
+			$this->state->release_lock( (int) $job->connection_id, $job_id );
 			SheetSync_Logger::log(
 				(int) $job->connection_id,
 				'job',
@@ -182,6 +186,7 @@ class SheetSync_Job_Runner {
 					if ( $loops > 1 ) {
 						if ( ! $this->state->extend_lock( (int) $job->connection_id, $lock_ttl, $job_id ) ) {
 							$this->jobs->cancel( $job_id );
+							$this->state->release_lock( (int) $job->connection_id, $job_id );
 							SheetSync_Logger::log(
 								(int) $job->connection_id,
 								'job',
