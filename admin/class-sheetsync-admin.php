@@ -390,28 +390,6 @@ class SheetSync_Pro_Admin {
     }
 
     /**
-     * Core admin stylesheet, script, and sheetsync localize object (all SheetSync screens).
-     */
-    private function enqueue_admin_base_assets( int $watch_connection_id ): void {
-        wp_enqueue_style(
-            'sheetsync-admin',
-            SHEETSYNC_PRO_URL . 'admin/css/admin-style.css',
-            array(),
-            filemtime( SHEETSYNC_PRO_DIR . 'admin/css/admin-style.css' )
-        );
-
-        wp_enqueue_script(
-            'sheetsync-admin',
-            SHEETSYNC_PRO_URL . 'admin/js/admin-script.js',
-            array( 'jquery' ),
-            filemtime( SHEETSYNC_PRO_DIR . 'admin/js/admin-script.js' ),
-            true
-        );
-
-        wp_localize_script( 'sheetsync-admin', 'sheetsync', $this->get_admin_script_localize_data( $watch_connection_id ) );
-    }
-
-    /**
      * Shared NPS localize fragment for slim admin bundles (Phase 5.2b).
      *
      * @return array{nps: array<string, mixed>, i18n: array<string, string>}

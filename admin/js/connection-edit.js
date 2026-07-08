@@ -2,6 +2,38 @@
 ( function( $ ) {
     'use strict';
 
+// ── Share-required error detail (ported from the unused admin-script.js bundle —
+//    this connection-edit.js bundle never loaded that file, so the "share this sheet
+//    with our service account" error used to throw a ReferenceError here) ─────────
+    function ssBuildShareErrorHtml( data ) {
+        const $wrap = $( '<div>' ).addClass( 'ss-share-error-detail' );
+        $wrap.append( $( '<p>' ).text( data.message || '' ) );
+
+        const email = data.share_email || sheetsync.account_email || '';
+        if ( email ) {
+            const $emailRow = $( '<p>' );
+            $emailRow.append( $( '<code>' ).text( email ) );
+            $emailRow.append( ' ' );
+            const $copy = $( '<button>', {
+                type  : 'button',
+                class : 'button button-small ss-copy-email-btn',
+                text  : sheetsync.i18n.copy_email || 'Copy email',
+            } ).attr( 'data-email', email );
+            $emailRow.append( $copy );
+            $wrap.append( $emailRow );
+        }
+
+        const steps = data.share_steps || sheetsync.share_steps || [];
+        if ( steps.length ) {
+            const $ol = $( '<ol>' );
+            steps.forEach( function( step ) {
+                $ol.append( $( '<li>' ).text( step ) );
+            } );
+            $wrap.append( $ol );
+        }
+        return $wrap;
+    }
+
 // ── Check sheet before sync ────────────────────────────────────────────────
     $( document ).on( 'click', '.ss-check-sheet-btn', function( e ) {
         e.preventDefault();
@@ -1436,13 +1468,4 @@
             ssTabObserver.observe( ssTabPanel, { attributes: true, attributeFilter: [ 'style', 'class' ] } );
         }
     }
-
-    
-// ── Spin animation for dashicons ──────────────────────────────────────────
-    const spinStyle = document.createElement( 'style' );
-    spinStyle.textContent = '.ss-spin { animation: ss-rotate 1s linear infinite; }' +
-                            '@keyframes ss-rotate { to { transform: rotate(360deg); } }';
-    document.head.appendChild( spinStyle );
-
-    
 }( jQuery ) );
