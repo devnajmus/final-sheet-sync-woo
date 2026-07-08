@@ -5,6 +5,18 @@
 // ── Manual Sync ────────────────────────────────────────────────────────────
     const jobWatchers = {};
 
+    // FIX Minor: every text node built in this file goes through $('<span>').text().html(),
+    // but href attribute values built from AJAX-response URL fields never did — a systemic
+    // gap. These URLs are normally server-constructed admin/internal links, so exploitability
+    // is low, but escape them the same way for defense-in-depth.
+    function escAttr( str ) {
+        return String( str === null || str === undefined ? '' : str )
+            .replace( /&/g, '&amp;' )
+            .replace( /"/g, '&quot;' )
+            .replace( /</g, '&lt;' )
+            .replace( />/g, '&gt;' );
+    }
+
     function isServerBusyMessage( msg ) {
         if ( ! msg ) {
             return false;
@@ -80,11 +92,11 @@
         body += '<div class="ss-sync-summary-actions">';
         const logsLink = logsUrlForConnection( connId );
         if ( logsLink ) {
-            body += '<a class="button button-secondary" href="' + logsLink + '">' + ( i18n.view_logs || 'View sync logs' ) + '</a>';
+            body += '<a class="button button-secondary" href="' + escAttr( logsLink ) + '">' + ( i18n.view_logs || 'View sync logs' ) + '</a>';
         }
         const conflictsLink = conflictsUrl();
         if ( conflictsLink ) {
-            body += '<a class="button button-secondary" href="' + conflictsLink + '">' + ( i18n.view_conflicts || 'Review conflicts' ) + '</a>';
+            body += '<a class="button button-secondary" href="' + escAttr( conflictsLink ) + '">' + ( i18n.view_conflicts || 'Review conflicts' ) + '</a>';
         }
         body += '<button type="button" class="button button-primary ss-sync-summary-dismiss">' +
             ( i18n.sync_summary_close || 'Done' ) + '</button></div>';
@@ -151,26 +163,26 @@
         const sheetNotReady = !! opts.sheet_not_ready || isSheetTabError( msg );
         if ( fixUrl ) {
             html += '<div class="ss-toast-detail"><a class="button button-small button-primary" href="' +
-                fixUrl + '">' + ( sheetsync.i18n.fix_connection || 'Fix connection' ) + '</a></div>';
+                escAttr( fixUrl ) + '">' + ( sheetsync.i18n.fix_connection || 'Fix connection' ) + '</a></div>';
         } else if ( sheetNotReady && connId ) {
             const connFix = 'admin.php?page=sheetsync&sheetsync_action=edit&connection_id=' +
                 encodeURIComponent( connId ) + '#tab-connection';
             html += '<div class="ss-toast-detail"><a class="button button-small button-primary" href="' +
-                connFix + '">' + ( sheetsync.i18n.fix_connection || 'Fix connection' ) + '</a></div>';
+                escAttr( connFix ) + '">' + ( sheetsync.i18n.fix_connection || 'Fix connection' ) + '</a></div>';
         }
         const logsUrl = logsUrlForConnection( connId );
         if ( logsUrl ) {
-            html += '<div class="ss-toast-detail"><a href="' + logsUrl + '">' +
+            html += '<div class="ss-toast-detail"><a href="' + escAttr( logsUrl ) + '">' +
                 ( sheetsync.i18n.view_logs || 'View sync logs' ) + '</a></div>';
         }
         if ( schedulerUrl ) {
-            html += '<div class="ss-toast-detail"><a href="' + schedulerUrl + '" target="_blank" rel="noopener">' +
+            html += '<div class="ss-toast-detail"><a href="' + escAttr( schedulerUrl ) + '" target="_blank" rel="noopener">' +
                 ( sheetsync.i18n.scheduler_blocked || 'Fix Scheduled Actions' ) + '</a></div>';
         }
         const cronUrl = opts.external_cron_url || '';
         if ( cronUrl ) {
             html += '<div class="ss-toast-detail"><a class="button button-small button-primary" href="' +
-                cronUrl + '">' + ( sheetsync.i18n.enable_background_cron || 'Enable Background Cron' ) + '</a></div>';
+                escAttr( cronUrl ) + '">' + ( sheetsync.i18n.enable_background_cron || 'Enable Background Cron' ) + '</a></div>';
         }
         if ( ! sheetNotReady ) {
             html += '<div class="ss-toast-detail"><button type="button" class="button button-small ss-sync-retry-btn">' +
@@ -1315,11 +1327,12 @@
 
         let dateBadge = '';
         if ( d.date_type === 'single' && d.date_single ) {
-            dateBadge = '<span class="ss-badge ss-badge-date">📅 ' + d.date_single + '</span>';
+            dateBadge = '<span class="ss-badge ss-badge-date">📅 ' + $( '<span>' ).text( d.date_single ).html() + '</span>';
         } else if ( d.date_type === 'range' ) {
             const from = d.date_from || '…';
             const to   = d.date_to   || '…';
-            dateBadge = '<span class="ss-badge ss-badge-date">📅 ' + from + ' → ' + to + '</span>';
+            dateBadge = '<span class="ss-badge ss-badge-date">📅 ' +
+                $( '<span>' ).text( from ).html() + ' → ' + $( '<span>' ).text( to ).html() + '</span>';
         }
 
         let parts = [];
@@ -1361,26 +1374,50 @@
 
     let activeJobPollTimer = null;
 
+    function stopActiveJobPoll() {
+        if ( activeJobPollTimer ) {
+            clearInterval( activeJobPollTimer );
+            activeJobPollTimer = null;
+        }
+    }
+
+    // FIX M-19: this used to poll every visible connection every 2.5s for as long as the
+    // tab stayed open, regardless of whether any sync job was actually running — it only
+    // required a connection's status element to exist in the DOM. Manual "Sync Now" clicks
+    // are handled by their own separate watch (see runManualSync()); this interval exists
+    // only to pick up a job that's *already* running on page load (e.g. from a background
+    // cron/webhook sync), so once a full round confirms nothing is active, it stops.
     function pollAllActiveJobs() {
         if ( ! sheetsync.rest_url ) {
             return;
         }
         const connIds = collectProgressConnIds();
         if ( ! connIds.length ) {
+            stopActiveJobPoll();
             return;
         }
+        let pending    = connIds.length;
+        let anyActive  = false;
         connIds.forEach( function( connId ) {
-            fetchActiveJob( connId ).done( function( res ) {
-                handleActiveJobPollResult( connId, res.job || {} );
-            } );
+            fetchActiveJob( connId )
+                .done( function( res ) {
+                    const job = res.job || {};
+                    if ( job && job.id && job.status !== 'completed' && job.status !== 'failed' ) {
+                        anyActive = true;
+                    }
+                    handleActiveJobPollResult( connId, job );
+                } )
+                .always( function() {
+                    pending--;
+                    if ( pending === 0 && ! anyActive ) {
+                        stopActiveJobPoll();
+                    }
+                } );
         } );
     }
 
     function scheduleActiveJobPoll() {
-        if ( activeJobPollTimer ) {
-            clearInterval( activeJobPollTimer );
-            activeJobPollTimer = null;
-        }
+        stopActiveJobPoll();
         if ( ! collectProgressConnIds().length ) {
             return;
         }

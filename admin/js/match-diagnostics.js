@@ -2,6 +2,16 @@
 ( function( $ ) {
 	'use strict';
 
+	// FIX Minor: text content here is escaped via $('<span>').text().html(), but the href
+	// right next to it wasn't — defense-in-depth consistency fix.
+	function escAttr( str ) {
+		return String( str === null || str === undefined ? '' : str )
+			.replace( /&/g, '&amp;' )
+			.replace( /"/g, '&quot;' )
+			.replace( /</g, '&lt;' )
+			.replace( />/g, '&gt;' );
+	}
+
 	function ssRenderMatchFindings( findings ) {
 		if ( ! findings || ! findings.length ) {
 			return '<p class="description">' + ( sheetsync.i18n.diag_no_issues || 'No issues found.' ) + '</p>';
@@ -15,7 +25,7 @@
 				: '';
 			let link = '';
 			if ( item.action_url && item.action_label ) {
-				link = ' <a href="' + item.action_url + '">' + $( '<span>' ).text( item.action_label ).html() + '</a>';
+				link = ' <a href="' + escAttr( item.action_url ) + '">' + $( '<span>' ).text( item.action_label ).html() + '</a>';
 			}
 			const cat = item.category || '';
 			const catLabel = cat.charAt( 0 ).toUpperCase() + cat.slice( 1 );

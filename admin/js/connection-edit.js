@@ -2,6 +2,16 @@
 ( function( $ ) {
     'use strict';
 
+// FIX Minor: escape href values the same way text nodes already are in this file
+// (defense-in-depth consistency fix).
+    function escAttr( str ) {
+        return String( str === null || str === undefined ? '' : str )
+            .replace( /&/g, '&amp;' )
+            .replace( /"/g, '&quot;' )
+            .replace( /</g, '&lt;' )
+            .replace( />/g, '&gt;' );
+    }
+
 // ── Share-required error detail (ported from the unused admin-script.js bundle —
 //    this connection-edit.js bundle never loaded that file, so the "share this sheet
 //    with our service account" error used to throw a ReferenceError here) ─────────
@@ -95,7 +105,7 @@
                 const icon = item.level === 'error' ? '❌' : ( item.level === 'warn' ? '⚠️' : '✅' );
                 let link = '';
                 if ( item.edit_url ) {
-                    link = ' <a href="' + item.edit_url + '" target="_blank" rel="noopener">Edit product</a>';
+                    link = ' <a href="' + escAttr( item.edit_url ) + '" target="_blank" rel="noopener">Edit product</a>';
                 }
                 let detail = '';
                 if ( item.column || item.value || item.expected ) {
