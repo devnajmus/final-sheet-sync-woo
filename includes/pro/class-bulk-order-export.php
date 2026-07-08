@@ -449,7 +449,11 @@ class SheetSync_Bulk_Order_Export {
                 $row[] = $all_fields[ $key ] ?? '';
             }
 
-            $rows[] = $row;
+            // FIX Security: customer-controlled fields (name, address, items, note) are
+            // written to a Sheets cell (USER_ENTERED) or CSV cell here — a formula-injection
+            // payload set at checkout would otherwise execute when the store owner opens the
+            // export. See sheetsync_sanitize_spreadsheet_cell().
+            $rows[] = array_map( 'sheetsync_sanitize_spreadsheet_cell', $row );
         }
 
         return $rows;

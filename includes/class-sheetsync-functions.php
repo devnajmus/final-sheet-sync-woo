@@ -1292,6 +1292,30 @@ if ( ! function_exists( 'sheetsync_purge_old_sync_jobs' ) ) {
 	}
 }
 
+if ( ! function_exists( 'sheetsync_sanitize_spreadsheet_cell' ) ) {
+	/**
+	 * FIX Security: neutralize a leading formula-trigger character before writing a value
+	 * into a Google Sheets cell or a CSV export (CWE-1236 — CSV/spreadsheet formula
+	 * injection). A customer can set billing name/address/note to e.g.
+	 * `=HYPERLINK("http://evil.com","x")` at checkout; when the store owner opens the
+	 * export in Excel or Google Sheets, the formula would otherwise execute. Prefixing with
+	 * a single quote is the standard mitigation — both Excel and Sheets treat a leading `'`
+	 * as "force this cell to plain text" and strip it from the displayed value.
+	 *
+	 * @param mixed $value
+	 * @return mixed
+	 */
+	function sheetsync_sanitize_spreadsheet_cell( $value ) {
+		if ( ! is_string( $value ) || '' === $value ) {
+			return $value;
+		}
+		if ( in_array( $value[0], array( '=', '+', '-', '@', "\t", "\r" ), true ) ) {
+			return "'" . $value;
+		}
+		return $value;
+	}
+}
+
 if ( ! function_exists( 'sheetsync_legacy_two_way_full_push' ) ) {
 	function sheetsync_legacy_two_way_full_push(): bool {
 		return (bool) get_option( 'sheetsync_legacy_two_way_full_push', false );

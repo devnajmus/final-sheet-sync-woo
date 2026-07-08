@@ -1467,19 +1467,26 @@ class SheetSync_Order_Sync {
             str_replace( array( '<br/>', '<br />', '<br>' ), ', ', $order->get_formatted_billing_address() )
         );
 
-        return array(
-            (string) $order->get_id(),
-            $order->get_date_created() ? $order->get_date_created()->date( 'Y-m-d H:i:s' ) : '',
-            $order->get_status(),
-            trim( $order->get_billing_first_name() . ' ' . $order->get_billing_last_name() ),
-            $order->get_billing_email(),
-            $order->get_billing_phone(),
-            $billing_address,
-            $this->format_order_net_total( $order ),
-            $order->get_payment_method_title(),
-            $items_summary,
-            $order->get_shipping_method(),
-            $order->get_customer_note(),
+        // FIX Security: every customer-controlled field here (name, address, items,
+        // shipping method, note) is written to a sheet cell with USER_ENTERED — a
+        // formula-injection payload set at checkout would otherwise execute when the store
+        // owner opens the sheet. See sheetsync_sanitize_spreadsheet_cell().
+        return array_map(
+            'sheetsync_sanitize_spreadsheet_cell',
+            array(
+                (string) $order->get_id(),
+                $order->get_date_created() ? $order->get_date_created()->date( 'Y-m-d H:i:s' ) : '',
+                $order->get_status(),
+                trim( $order->get_billing_first_name() . ' ' . $order->get_billing_last_name() ),
+                $order->get_billing_email(),
+                $order->get_billing_phone(),
+                $billing_address,
+                $this->format_order_net_total( $order ),
+                $order->get_payment_method_title(),
+                $items_summary,
+                $order->get_shipping_method(),
+                $order->get_customer_note(),
+            )
         );
     }
 
