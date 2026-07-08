@@ -6,6 +6,23 @@
     }
 
     const W = sheetsyncWizard;
+
+    // FIX Security: sheet-test-result text (message, sheet_tab_warning) can legitimately
+    // embed the spreadsheet title or sheet-tab name — both attacker-controlled if the sheet
+    // is shared/untrusted — and was inserted via .html() unescaped in a few places below.
+    // connection-edit.js's near-identical "Test Connection" panel already escapes the same
+    // kind of data via document.createTextNode/.text(); this brings this file in line.
+    function escHtml( str ) {
+        return $( '<span>' ).text( str === null || str === undefined ? '' : str ).html();
+    }
+    function escAttr( str ) {
+        return String( str === null || str === undefined ? '' : str )
+            .replace( /&/g, '&amp;' )
+            .replace( /"/g, '&quot;' )
+            .replace( /</g, '&lt;' )
+            .replace( />/g, '&gt;' );
+    }
+
     let currentStep = Math.max( 1, Math.min( 7, parseInt( W.initial_step, 10 ) || 1 ) );
     let connectionId = parseInt( W.connection_id, 10 ) || 0;
     let googleReady = !!( W.account_email && W.account_email !== '' );
@@ -270,7 +287,7 @@
         .done( function( res ) {
             if ( res.success ) {
                 sheetTested = true;
-                $out.addClass( 'is-success' ).html( '✅ ' + ( res.data.message || 'OK' ) );
+                $out.addClass( 'is-success' ).html( '✅ ' + escHtml( res.data.message || 'OK' ) );
                 if ( res.data.sheets && res.data.sheets.length ) {
                     const $sel = $( '#ss-wizard-sheet-tab' );
                     const cur  = getSheetTabName();
@@ -281,7 +298,7 @@
                     if ( res.data.sheets.indexOf( cur ) >= 0 ) {
                         $sel.val( cur );
                     } else if ( res.data.sheet_tab_found === false && res.data.sheet_tab_warning ) {
-                        $out.append( '<br><span class="description">' + res.data.sheet_tab_warning + '</span>' );
+                        $out.append( '<br><span class="description">' + escHtml( res.data.sheet_tab_warning ) + '</span>' );
                     } else {
                         $sel.val( res.data.sheets[0] );
                     }
@@ -291,10 +308,10 @@
             } else {
                 sheetTested = false;
                 saveState( { sheet_tested: false } );
-                let html = '✗ ' + ( ( res.data && res.data.message ) || 'Failed' );
+                let html = '✗ ' + escHtml( ( res.data && res.data.message ) || 'Failed' );
                 const email = ( res.data && res.data.share_email ) || W.account_email || '';
                 if ( email ) {
-                    html += '<br><code>' + email + '</code> <button type="button" class="button ss-copy-email-btn" data-email="' + email + '">' + ( W.i18n.copy_email || 'Copy' ) + '</button>';
+                    html += '<br><code>' + escHtml( email ) + '</code> <button type="button" class="button ss-copy-email-btn" data-email="' + escAttr( email ) + '">' + ( W.i18n.copy_email || 'Copy' ) + '</button>';
                 }
                 $out.addClass( 'is-error' ).html( html );
             }

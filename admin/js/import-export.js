@@ -305,7 +305,12 @@
                 if (d.log && d.log.length) {
                     d.log.forEach(function(line) {
                         const cls = line.type === 'created' ? 'log-ok' : line.type === 'skipped' ? 'log-skip' : 'log-err';
-                        $log.append('<div class="' + cls + '">' + line.msg + '</div>');
+                        // FIX Security: line.msg often embeds the product title/SKU read
+                        // directly from the Google Sheet, which is attacker-influenced if
+                        // the sheet is shared with an untrusted collaborator. Every other
+                        // HTML-building helper in this file escapes; this was the one that
+                        // didn't.
+                        $log.append('<div class="' + cls + '">' + $('<span>').text(line.msg).html() + '</div>');
                     });
                 }
 

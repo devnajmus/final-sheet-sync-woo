@@ -334,6 +334,11 @@
             if (!w) {
                 return;
             }
+            // FIX Security: sever the back-reference to this dashboard tab. Passing the
+            // 'noopener' window feature would do this too, but it also makes window.open()
+            // return null (per spec) — which we need a handle to, to write the report into.
+            // Setting opener = null directly achieves the same isolation without losing it.
+            w.opener = null;
             w.document.open();
             w.document.write(r.data.html);
             w.document.close();
