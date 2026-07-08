@@ -334,18 +334,29 @@ class SheetSync_Dashboard_Phase3 {
             return $data;
         }
 
-        $dash  = new SheetSync_Sales_Dashboard();
-        $range = $dash->get_period_range_public( $period );
-        $paid  = $dash->get_order_ids_in_range_public( $range['start'], $range['end'], $dash->get_paid_statuses_public() );
-        $cogs  = self::calculate_cogs_for_orders( $paid );
-
         $net_sales = (float) ( $data['summary']['net_sales'] ?? $data['summary']['total_revenue'] ?? 0 );
+
+        // FIX Performance: unlike the 30-day sold-count map (cached 15 min), this had no
+        // caching at all and re-walked every paid order's line items on every sales-
+        // dashboard request when COGS is enabled. Cache keyed by period + day, consistent
+        // with the sold-count cache's own convention.
+        $cache_key = 'ss_dash_cogs_' . sanitize_key( $period ) . '_' . wp_date( 'Y-m-d' );
+        $cogs      = get_transient( $cache_key );
+
+        if ( ! is_array( $cogs ) ) {
+            $dash  = new SheetSync_Sales_Dashboard();
+            $range = $dash->get_period_range_public( $period );
+            $paid  = $dash->get_order_ids_in_range_public( $range['start'], $range['end'], $dash->get_paid_statuses_public() );
+            $cogs  = array_merge(
+                self::calculate_cogs_for_orders( $paid ),
+                array( 'products_profit' => self::get_product_profit_breakdown( $paid, 10 ) )
+            );
+            set_transient( $cache_key, $cogs, 15 * MINUTE_IN_SECONDS );
+        }
+
         $data['cogs'] = array_merge(
             $cogs,
-            array(
-                'net_sales'       => round( $net_sales, 2 ),
-                'products_profit' => self::get_product_profit_breakdown( $paid, 10 ),
-            )
+            array( 'net_sales' => round( $net_sales, 2 ) )
         );
 
         if ( $cogs['total_cogs'] > 0 ) {
