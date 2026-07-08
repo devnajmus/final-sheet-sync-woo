@@ -1148,6 +1148,11 @@ class SheetSync_Sales_Dashboard {
 
         $category_map = array();
         $product_map  = array();
+        // FIX M-11 (Performance): the wc_get_product() calls above are correctly deduped
+        // via $product_map's isset() check, but the wp_get_post_terms() call right after
+        // was not — the same product ordered in many orders re-triggered a term lookup
+        // every time.
+        $term_lookup_cache = array();
 
         foreach ( $base_paid as $order_id ) {
             $order = $this->get_order( $order_id );
@@ -1177,8 +1182,12 @@ class SheetSync_Sales_Dashboard {
                 }
 
                 $category_product_id = $product_id > 0 ? $product_id : $variation_id;
-                $terms = wp_get_post_terms( $category_product_id, 'product_cat', array( 'fields' => 'all' ) );
-                if ( is_wp_error( $terms ) || empty( $terms ) ) {
+                if ( ! isset( $term_lookup_cache[ $category_product_id ] ) ) {
+                    $fetched = wp_get_post_terms( $category_product_id, 'product_cat', array( 'fields' => 'all' ) );
+                    $term_lookup_cache[ $category_product_id ] = is_wp_error( $fetched ) ? array() : (array) $fetched;
+                }
+                $terms = $term_lookup_cache[ $category_product_id ];
+                if ( empty( $terms ) ) {
                     $category_map['0'] = __( 'Uncategorized', 'sheetsync-for-woocommerce' );
                     continue;
                 }
@@ -1570,44 +1579,90 @@ class SheetSync_Sales_Dashboard {
     /**
      * Monthly sales: orders count + revenue for each month.
      */
+    /**
+     * FIX M-10 (Performance): this used to run up to 24 separate wc_get_orders() queries
+     * (one per month per status set) instead of a single range query bucketed in PHP — the
+     * pattern get_daily_sales() already uses correctly for its own per-day breakdown.
+     */
     private function get_monthly_sales( string $period, array $filters = array() ): array {
         if ( in_array( $period, array( '7days', '30days' ), true ) ) {
             return $this->get_daily_sales( $period === '7days' ? 7 : 30, $filters );
         }
 
         $months_count = $period === '6months' ? 6 : 12;
-        $results      = array();
 
+        $month_keys = array();
         for ( $i = $months_count - 1; $i >= 0; $i-- ) {
-            $timestamp  = strtotime( "-{$i} months", $this->site_timestamp() );
-            $year       = (int) wp_date( 'Y', $timestamp );
-            $month      = (int) wp_date( 'n', $timestamp );
-            $month_name = wp_date( 'M', $timestamp );
-
-            $start = wp_date( 'Y-m-01 00:00:00', $timestamp );
-            $end   = wp_date( 'Y-m-t 23:59:59', $timestamp );
-
-            $paid_ids = $this->filter_order_ids(
-                $this->get_order_ids_in_range( $start, $end, $this->get_paid_statuses() ),
-                $filters
+            $timestamp    = strtotime( "-{$i} months", $this->site_timestamp() );
+            $month_keys[] = array(
+                'key'        => wp_date( 'Y-m', $timestamp ),
+                'month_name' => wp_date( 'M', $timestamp ),
+                'year'       => (int) wp_date( 'Y', $timestamp ),
             );
-            $all_ids  = $this->filter_order_ids(
-                $this->get_order_ids_in_range( $start, $end, $this->get_reportable_statuses() ),
-                $filters
-            );
-            $metrics  = $this->aggregate_order_metrics( $paid_ids );
+        }
+
+        if ( empty( $month_keys ) ) {
+            return array();
+        }
+
+        $earliest_ts = strtotime( '-' . ( $months_count - 1 ) . ' months', $this->site_timestamp() );
+        $start       = wp_date( 'Y-m-01 00:00:00', $earliest_ts );
+        $end         = wp_date( 'Y-m-t 23:59:59', $this->site_timestamp() );
+
+        $paid_ids = $this->filter_order_ids(
+            $this->get_order_ids_in_range( $start, $end, $this->get_paid_statuses() ),
+            $filters
+        );
+        $all_ids = $this->filter_order_ids(
+            $this->get_order_ids_in_range( $start, $end, $this->get_reportable_statuses() ),
+            $filters
+        );
+
+        $paid_by_month = array();
+        $all_by_month  = array();
+        foreach ( $month_keys as $m ) {
+            $paid_by_month[ $m['key'] ] = array();
+            $all_by_month[ $m['key'] ]  = array();
+        }
+
+        foreach ( $paid_ids as $order_id ) {
+            $order = $this->get_order( (int) $order_id );
+            if ( ! $order ) {
+                continue;
+            }
+            $key = wp_date( 'Y-m', $order->get_date_created()->getTimestamp() );
+            if ( isset( $paid_by_month[ $key ] ) ) {
+                $paid_by_month[ $key ][] = (int) $order_id;
+            }
+        }
+        foreach ( $all_ids as $order_id ) {
+            $order = $this->get_order( (int) $order_id );
+            if ( ! $order ) {
+                continue;
+            }
+            $key = wp_date( 'Y-m', $order->get_date_created()->getTimestamp() );
+            if ( isset( $all_by_month[ $key ] ) ) {
+                $all_by_month[ $key ][] = (int) $order_id;
+            }
+        }
+
+        $results = array();
+        foreach ( $month_keys as $m ) {
+            $paid_month = $paid_by_month[ $m['key'] ];
+            $all_month  = $all_by_month[ $m['key'] ];
+            $metrics    = $this->aggregate_order_metrics( $paid_month );
 
             $profit   = max( 0, (float) $metrics['net_sales'] - (float) $metrics['total_tax'] - (float) $metrics['total_shipping'] );
             $expenses = (float) $metrics['total_tax'] + (float) $metrics['total_shipping'] + (float) $metrics['total_refunds'];
 
             $results[] = array(
-                'month'    => $month_name . ' ' . $year,
-                'label'    => $month_name,
-                'orders'   => count( $all_ids ),
-                'paid_orders' => count( $paid_ids ),
-                'revenue'  => $metrics['net_sales'],
-                'profit'   => round( $profit, 2 ),
-                'expenses' => round( $expenses, 2 ),
+                'month'       => $m['month_name'] . ' ' . $m['year'],
+                'label'       => $m['month_name'],
+                'orders'      => count( $all_month ),
+                'paid_orders' => count( $paid_month ),
+                'revenue'     => $metrics['net_sales'],
+                'profit'      => round( $profit, 2 ),
+                'expenses'    => round( $expenses, 2 ),
             );
         }
 
@@ -1719,22 +1774,24 @@ class SheetSync_Sales_Dashboard {
 
             foreach ( $order->get_items() as $item ) {
                 $product_id = $item->get_product_id();
-                $product    = wc_get_product( $product_id );
-                $name       = $product ? $product->get_name() : $item->get_name();
-                $qty        = (int) $item->get_quantity();
-                $revenue    = (float) $item->get_total();
 
+                // FIX M-11 (Performance): wc_get_product() used to run for every line item
+                // even when the same product repeats across many orders (e.g. a bestseller
+                // ordered 500 times = 500 fetches) — the dedup check ran after the fetch,
+                // not before it. Moving the fetch inside the isset() guard means it only
+                // runs once per unique product.
                 if ( ! isset( $product_sales[ $product_id ] ) ) {
+                    $product = wc_get_product( $product_id );
                     $product_sales[ $product_id ] = array(
                         'product_id' => $product_id,
-                        'name'     => $name,
+                        'name'     => $product ? $product->get_name() : $item->get_name(),
                         'quantity' => 0,
                         'revenue'  => 0.0,
                         'image'    => $product ? wp_get_attachment_image_url( $product->get_image_id(), 'thumbnail' ) : '',
                     );
                 }
-                $product_sales[ $product_id ]['quantity'] += $qty;
-                $product_sales[ $product_id ]['revenue']  += $revenue;
+                $product_sales[ $product_id ]['quantity'] += (int) $item->get_quantity();
+                $product_sales[ $product_id ]['revenue']  += (float) $item->get_total();
             }
         }
 
@@ -1766,6 +1823,12 @@ class SheetSync_Sales_Dashboard {
      */
     private function get_top_categories( array $order_ids, int $limit = 8 ): array {
         $categories = array();
+        // FIX M-11 (Performance): unlike get_filter_options() in this same class, this had
+        // zero deduplication — wc_get_product() and wp_get_post_terms() both re-ran for
+        // every line item, even repeat orders of the same product. product_id => term
+        // array (or null when the product no longer exists, matching the original
+        // behavior of skipping that line item entirely).
+        $term_cache = array();
 
         foreach ( $order_ids as $order_id ) {
             $order = $this->get_order( $order_id );
@@ -1774,13 +1837,23 @@ class SheetSync_Sales_Dashboard {
             }
 
             foreach ( $order->get_items() as $item ) {
-                $product = wc_get_product( $item->get_product_id() );
-                if ( ! $product ) {
-                    continue;
+                $product_id = $item->get_product_id();
+
+                if ( ! array_key_exists( $product_id, $term_cache ) ) {
+                    $product = wc_get_product( $product_id );
+                    if ( ! $product ) {
+                        $term_cache[ $product_id ] = null;
+                    } else {
+                        $fetched = wp_get_post_terms( $product->get_id(), 'product_cat', array( 'fields' => 'all' ) );
+                        $term_cache[ $product_id ] = is_wp_error( $fetched ) ? array() : (array) $fetched;
+                    }
                 }
 
-                $terms = wp_get_post_terms( $product->get_id(), 'product_cat', array( 'fields' => 'all' ) );
-                if ( is_wp_error( $terms ) || empty( $terms ) ) {
+                $terms = $term_cache[ $product_id ];
+                if ( null === $terms ) {
+                    continue;
+                }
+                if ( empty( $terms ) ) {
                     $key = '0';
                     if ( ! isset( $categories[ $key ] ) ) {
                         $categories[ $key ] = array(
@@ -2233,6 +2306,13 @@ class SheetSync_Sales_Dashboard {
     /**
      * New vs returning customers per day in the active period window.
      */
+    /**
+     * FIX M-11 (Performance): this used to run one wc_get_orders() query per day (7-30
+     * iterations) instead of a single range query bucketed in PHP. The new/returning
+     * classification is order-dependent — $known accumulates chronologically day-by-day —
+     * so day_keys must stay built oldest-to-newest and the per-day loop must still run in
+     * that same order; only the per-day *query* is removed.
+     */
     private function get_customer_trend( string $period, array $filters = array() ): array {
         $days = in_array( $period, array( '7days', '30days' ), true )
             ? ( $period === '7days' ? 7 : 30 )
@@ -2240,22 +2320,50 @@ class SheetSync_Sales_Dashboard {
 
         $window_start = $this->site_relative_datetime( '-' . ( $days - 1 ) . ' days' );
         $known        = $this->get_customer_keys_before( $window_start );
-        $results      = array();
 
+        $day_keys = array();
         for ( $i = $days - 1; $i >= 0; $i-- ) {
-            $timestamp = strtotime( "-{$i} days", $this->site_timestamp() );
-            $date      = wp_date( 'Y-m-d', $timestamp );
-            $start     = $date . ' 00:00:00';
-            $end       = $date . ' 23:59:59';
-            $order_ids = $this->filter_order_ids(
-                $this->get_order_ids_in_range( $start, $end, $this->get_reportable_statuses() ),
-                $filters
+            $timestamp  = strtotime( "-{$i} days", $this->site_timestamp() );
+            $day_keys[] = array(
+                'key'       => wp_date( 'Y-m-d', $timestamp ),
+                'timestamp' => $timestamp,
             );
+        }
+
+        if ( empty( $day_keys ) ) {
+            return array();
+        }
+
+        $range_start = $day_keys[0]['key'] . ' 00:00:00';
+        $range_end   = $day_keys[ count( $day_keys ) - 1 ]['key'] . ' 23:59:59';
+
+        $order_ids = $this->filter_order_ids(
+            $this->get_order_ids_in_range( $range_start, $range_end, $this->get_reportable_statuses() ),
+            $filters
+        );
+
+        $ids_by_day = array();
+        foreach ( $day_keys as $day ) {
+            $ids_by_day[ $day['key'] ] = array();
+        }
+        foreach ( $order_ids as $order_id ) {
+            $order = $this->get_order( (int) $order_id );
+            if ( ! $order ) {
+                continue;
+            }
+            $date_key = wp_date( 'Y-m-d', $order->get_date_created()->getTimestamp() );
+            if ( isset( $ids_by_day[ $date_key ] ) ) {
+                $ids_by_day[ $date_key ][] = (int) $order_id;
+            }
+        }
+
+        $results = array();
+        foreach ( $day_keys as $day ) {
             $new       = 0;
             $returning = 0;
             $seen_day  = array();
 
-            foreach ( $order_ids as $order_id ) {
+            foreach ( $ids_by_day[ $day['key'] ] as $order_id ) {
                 $order = $this->get_order( $order_id );
                 if ( ! $order ) {
                     continue;
@@ -2276,7 +2384,7 @@ class SheetSync_Sales_Dashboard {
             }
 
             $results[] = array(
-                'label'     => wp_date( 'M j', $timestamp ),
+                'label'     => wp_date( 'M j', $day['timestamp'] ),
                 'new'       => $new,
                 'returning' => $returning,
             );
