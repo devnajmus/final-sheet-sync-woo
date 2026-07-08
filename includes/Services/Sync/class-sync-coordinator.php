@@ -57,6 +57,25 @@ class SheetSync_Sync_Coordinator {
 		// Full export to sheet: bootstrap push only (no sheet→WC pull of thousands of empty rows).
 		// Two-way + pull_before_export: pull sheet edits first, then full push (safer than overwriting merchant sheet edits).
 		$explicit_direction = isset( $args['direction'] ) ? sanitize_text_field( (string) $args['direction'] ) : '';
+		// FIX Major (authorization boundary): a client-supplied direction override was
+		// previously honored unconditionally, letting an authenticated user force e.g. a
+		// "push" job onto a connection explicitly configured as pull-only
+		// (sync_direction = sheets_to_wc) — silently pushing WooCommerce data into a
+		// sheet the merchant locked to one-way import. Only accept the override when it
+		// doesn't cross the connection's configured direction boundary; otherwise fall
+		// through to the normal direction resolution below exactly as if no override had
+		// been supplied.
+		if ( '' !== $explicit_direction ) {
+			$explicit_compatible = match ( (string) $conn->sync_direction ) {
+				'sheets_to_wc' => 'pull' === $explicit_direction,
+				'wc_to_sheets' => 'push' === $explicit_direction,
+				'two_way'      => in_array( $explicit_direction, array( 'pull', 'push', 'two_way' ), true ),
+				default        => false,
+			};
+			if ( ! $explicit_compatible ) {
+				$explicit_direction = '';
+			}
+		}
 		if ( in_array( $explicit_direction, array( 'pull', 'push', 'two_way' ), true ) ) {
 			$direction = $explicit_direction;
 		} elseif ( 'full' === $mode && 'two_way' === (string) $conn->sync_direction && ! empty( $args['pull_before_export'] ) ) {

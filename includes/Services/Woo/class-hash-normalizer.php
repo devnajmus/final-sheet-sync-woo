@@ -73,11 +73,25 @@ class SheetSync_Hash_Normalizer {
 		if ( in_array( $field, array( '_regular_price', '_sale_price', '_weight', '_length', '_width', '_height' ), true ) ) {
 			if ( class_exists( 'SheetSync_Field_Mapper', false )
 				&& SheetSync_Field_Mapper::is_display_price_range( $value ) ) {
-				return '';
+				// FIX Major (missed update): previously collapsed to '' unconditionally,
+				// making the change-detection hash blind to the range's actual content —
+				// a variation price/weight/dimension edit that shifted a variable parent's
+				// displayed "10 – 20" range never caused the parent row to be re-pushed if
+				// nothing else about the parent changed, since the hash contribution for
+				// "10 – 20" and "10 – 35" was identically ''. Normalize each side of the
+				// range instead of discarding it.
+				return $this->normalize_display_range( $value );
 			}
-			$value = preg_replace( '/[^\d.\-]/', '', $value );
-			if ( $value !== '' && is_numeric( $value ) ) {
-				return rtrim( rtrim( sprintf( '%.4f', (float) $value ), '0' ), '.' );
+			// FIX Major: use the same comma-aware parser as the actual import path
+			// (sheetsync_normalize_sheet_price) instead of a regex that just deletes
+			// commas — the old code turned "12,50" into "1250" and "1.234,56" into
+			// "1.23456", so on comma-decimal-locale sheets the sheet-side hash never
+			// matched the WC-side hash and every row re-synced on every single run.
+			$parsed = function_exists( 'sheetsync_normalize_sheet_price' )
+				? sheetsync_normalize_sheet_price( $value )
+				: preg_replace( '/[^\d.\-]/', '', $value );
+			if ( is_string( $parsed ) && $parsed !== '' && is_numeric( $parsed ) ) {
+				return rtrim( rtrim( sprintf( '%.4f', (float) $parsed ), '0' ), '.' );
 			}
 			return '';
 		}
@@ -91,6 +105,28 @@ class SheetSync_Hash_Normalizer {
 		}
 
 		return $value;
+	}
+
+	/**
+	 * Normalize a "10 – 20" style display range into a stable, comparable form (each
+	 * side normalized the same way as a plain numeric field) instead of discarding it.
+	 */
+	private function normalize_display_range( string $value ): string {
+		if ( ! preg_match_all( '/\d[\d.,]*/u', $value, $matches ) || empty( $matches[0] ) ) {
+			return $value;
+		}
+		$parts = array();
+		foreach ( $matches[0] as $num ) {
+			// Same comma-aware parsing as normalize_field_value() — each side of a
+			// "10,50 – 20,00" range must normalize identically to a plain cell.
+			$clean = function_exists( 'sheetsync_normalize_sheet_price' )
+				? sheetsync_normalize_sheet_price( (string) $num )
+				: preg_replace( '/[^\d.]/', '', (string) $num );
+			if ( is_string( $clean ) && $clean !== '' && is_numeric( $clean ) ) {
+				$parts[] = rtrim( rtrim( sprintf( '%.4f', (float) $clean ), '0' ), '.' );
+			}
+		}
+		return implode( '-', $parts );
 	}
 
 	/**

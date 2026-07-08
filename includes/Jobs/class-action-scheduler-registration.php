@@ -69,15 +69,22 @@ class SheetSync_Action_Scheduler_Registration {
 			define( 'SHEETSYNC_BG_SYNC', true );
 		}
 
-		$key   = 'sheetsync_dirty_products_' . $connection_id;
-		$dirty = get_transient( $key );
-		if ( ! is_array( $dirty ) || empty( $dirty ) ) {
+		if ( ! function_exists( 'sheetsync_get_dirty_product_ids' ) ) {
+			return;
+		}
+		$product_ids = sheetsync_get_dirty_product_ids( $connection_id, self::DEFERRED_PUSH_BATCH );
+		if ( empty( $product_ids ) ) {
 			return;
 		}
 
 		$conn = SheetSync_Sync_Engine::get_connection( $connection_id );
-		if ( ! $conn || ! sheetsync_connection_allows_push( $conn ) ) {
-			delete_transient( $key );
+		// FIX Major: also require an active connection, not just a push-capable
+		// direction — previously a connection paused after a product was marked dirty
+		// but before this deferred job ran would still receive the push.
+		if ( ! $conn || 'active' !== (string) ( $conn->status ?? '' ) || ! sheetsync_connection_allows_push( $conn ) ) {
+			if ( function_exists( 'sheetsync_clear_all_dirty_products' ) ) {
+				sheetsync_clear_all_dirty_products( $connection_id );
+			}
 			return;
 		}
 
@@ -99,8 +106,7 @@ class SheetSync_Action_Scheduler_Registration {
 			: null;
 
 		try {
-			$pusher      = new SheetSync_Push_To_Sheet_Service();
-			$product_ids = array_slice( array_map( 'intval', array_keys( $dirty ) ), 0, self::DEFERRED_PUSH_BATCH );
+			$pusher = new SheetSync_Push_To_Sheet_Service();
 
 			if ( $map_repo ) {
 				$map_repo->prefetch_by_product_ids( $connection_id, $product_ids );
@@ -110,15 +116,22 @@ class SheetSync_Action_Scheduler_Registration {
 				? sheetsync_load_products_batch( $product_ids )
 				: array();
 
+			// FIX Major (lost updates under concurrency): only ever delete the specific
+			// product_ids this run actually finished with — never a blind "whatever the
+			// queue looked like a moment ago" overwrite. A product marked dirty by a
+			// concurrent request while this loop is running (which can take several
+			// seconds across up to 50 API pushes) simply isn't in $product_ids, so it's
+			// left untouched here and picked up on the very next tick instead of being
+			// silently dropped.
+			$done = array();
 			foreach ( $product_ids as $product_id ) {
 				$product = $products_by_id[ $product_id ] ?? wc_get_product( $product_id );
 				if ( ! $product ) {
-					unset( $dirty[ $product_id ] );
+					$done[] = $product_id;
 					continue;
 				}
-				$pushed = $pusher->push_single_product_unlocked( $product, $conn );
-				if ( $pushed ) {
-					unset( $dirty[ $product_id ] );
+				if ( $pusher->push_single_product_unlocked( $product, $conn ) ) {
+					$done[] = $product_id;
 				}
 			}
 
@@ -126,11 +139,12 @@ class SheetSync_Action_Scheduler_Registration {
 				$map_repo->clear_prefetch_cache();
 			}
 
-			if ( ! empty( $dirty ) ) {
-				set_transient( $key, $dirty, 15 * MINUTE_IN_SECONDS );
+			if ( ! empty( $done ) && function_exists( 'sheetsync_clear_dirty_products' ) ) {
+				sheetsync_clear_dirty_products( $connection_id, $done );
+			}
+
+			if ( function_exists( 'sheetsync_count_dirty_products' ) && sheetsync_count_dirty_products( $connection_id ) > 0 ) {
 				$this->reschedule_deferred_push( $connection_id, 5 );
-			} else {
-				delete_transient( $key );
 			}
 		} finally {
 			if ( $state_repo ) {

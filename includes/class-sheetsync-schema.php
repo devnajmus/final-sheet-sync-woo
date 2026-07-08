@@ -11,7 +11,7 @@ if ( ! class_exists( 'SheetSync_Schema' ) ) :
 
 class SheetSync_Schema {
 
-	public const DB_VERSION = '2.1.4';
+	public const DB_VERSION = '2.1.5';
 
 	/**
 	 * Run all migrations (activation + plugins_loaded upgrade).
@@ -301,6 +301,26 @@ class SheetSync_Schema {
 			// table scan as sync_jobs grew. Run every 120s by the watchdog, so it matters.
 			self::maybe_add_job_status_index();
 			$installed = '2.1.4';
+		}
+
+		if ( version_compare( $installed, '2.1.5', '<' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+			$charset = $wpdb->get_charset_collate();
+			// FIX Major (lost updates under concurrency): the realtime push "dirty" queue
+			// was a single transient holding a PHP array, read once at the top of
+			// deferred_push() and blindly overwritten at the end — a product marked dirty
+			// by a concurrent request while a push was mid-flight was silently dropped
+			// when the stale in-memory copy was written back. One row per
+			// (connection_id, product_id) with an atomic upsert removes the race the same
+			// way sheetsync_rate_limits did for the rate limiter (2.1.3) above.
+			$dirty_products_sql = "CREATE TABLE {$wpdb->prefix}sheetsync_dirty_products (
+			connection_id BIGINT UNSIGNED NOT NULL,
+			product_id BIGINT UNSIGNED NOT NULL,
+			marked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (connection_id, product_id)
+		) $charset;";
+			dbDelta( $dirty_products_sql );
+			$installed = '2.1.5';
 		}
 
 		if ( $installed !== (string) get_option( 'sheetsync_schema_version', '' ) ) {

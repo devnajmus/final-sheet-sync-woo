@@ -44,6 +44,25 @@ class SheetSync_Rate_Limiter {
 				__( 'Google Sheets API rate limit reached. Retrying shortly.', 'sheetsync-for-woocommerce' )
 			);
 		}
+
+		// FIX Minor: every connection authenticates with exactly one shared Google
+		// credential plugin-wide (a single service-account/OAuth identity — see
+		// class-google-auth.php, which stores it under one global option unkeyed by
+		// connection). Google enforces its real quota per that one credential, not per
+		// SheetSync connection, so N connections each independently staying under their
+		// own per-connection limit can still jointly exceed the one real shared quota.
+		// Enforce a second, global ceiling in addition to the per-connection one above —
+		// a no-op in the common single-active-connection case, since the two counts are
+		// then identical.
+		if ( null !== $this->connection_id ) {
+			$global_limit = max( 1, (int) apply_filters( 'sheetsync_google_' . $bucket . '_limit_per_minute_global', $limit ) );
+			$global_count = $this->atomic_increment( 'google_' . $bucket . '_global', $cost, 60 );
+			if ( $global_count > $global_limit ) {
+				throw new SheetSync_Rate_Limit_Exception(
+					__( 'Google Sheets API rate limit reached. Retrying shortly.', 'sheetsync-for-woocommerce' )
+				);
+			}
+		}
 	}
 
 	/**

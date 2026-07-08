@@ -58,6 +58,15 @@ class SheetSync_Pro_Multisite_Stock {
 			return;
 		}
 
+		// FIX Minor (inconsistent guard): unlike SheetSync_Two_Way_Sync and
+		// SheetSync_Stock_Guard, this never checked is_internal_update() — a stock value
+		// written during a Sheets→WC pull was broadcast to remote multisite peers as if
+		// it were a genuine local sale/admin edit, inconsistent with how the rest of the
+		// trigger layer treats pull-writes.
+		if ( class_exists( 'SheetSync_Product_Updater', false ) && SheetSync_Product_Updater::is_internal_update() ) {
+			return;
+		}
+
 		$pid = $product->get_id();
 		if ( $pid && get_transient( 'sheetsync_skip_stock_broadcast_' . $pid ) ) {
 			delete_transient( 'sheetsync_skip_stock_broadcast_' . $pid );

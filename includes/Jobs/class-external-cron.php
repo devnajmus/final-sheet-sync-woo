@@ -121,6 +121,20 @@ class SheetSync_External_Cron {
 
 		$steps = array();
 
+		// FIX Major: nothing in this method ever triggered wp-cron.php, so interval-based
+		// "Scheduled Sync" (SheetSync_Cron_Manager, registered purely via
+		// wp_schedule_event()) silently never fired on a genuinely low-traffic site even
+		// with External Cron enabled — a merchant enabling this feature to work around
+		// WP-Cron's page-load dependency got no fallback for their actual scheduled sync
+		// interval, only for the job/media/poller maintenance below. spawn_cron() is
+		// WordPress's own mechanism for an external caller to trigger the real dispatcher
+		// (a non-blocking loopback request to wp-cron.php); it already no-ops safely if
+		// nothing is due or a spawn happened moments ago, so it's safe to call on every hit.
+		if ( function_exists( 'spawn_cron' ) ) {
+			spawn_cron();
+			$steps['wp_cron'] = array( 'status' => 'spawned' );
+		}
+
 		if ( class_exists( 'ActionScheduler_QueueRunner', false ) ) {
 			try {
 				$budget = max( 3, min( 20, $deadline - time() ) );

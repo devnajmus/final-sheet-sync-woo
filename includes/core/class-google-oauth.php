@@ -230,6 +230,18 @@ class SheetSync_Google_OAuth {
         return ( time() - $anchor ) > ( $max_age_days * DAY_IN_SECONDS );
     }
 
+    /**
+     * Clear only the cached access token (not the refresh token / connection) so the
+     * next get_access_token() call mints a fresh one — used when Google rejects the
+     * current token (HTTP 401) rather than tearing down the whole OAuth connection.
+     */
+    public static function reset(): void {
+        self::$access_token  = null;
+        self::$token_expires = 0;
+        delete_transient( 'sheetsync_oauth_access_token' );
+        wp_cache_delete( 'sheetsync_oauth_access_token', 'sheetsync' );
+    }
+
     public static function get_access_token(): string {
         if ( self::$access_token && time() < self::$token_expires - 60 ) {
             return self::$access_token;
@@ -249,47 +261,76 @@ class SheetSync_Google_OAuth {
             throw new RuntimeException( esc_html__( 'Google OAuth is not connected.', 'sheetsync-for-woocommerce' ) );
         }
 
-        $response = wp_remote_post(
-            'https://oauth2.googleapis.com/token',
-            array(
-                'timeout' => 30,
-                'body'    => array(
-                    'client_id'     => self::get_client_id(),
-                    'client_secret' => self::get_client_secret(),
-                    'refresh_token' => $refresh,
-                    'grant_type'    => 'refresh_token',
-                ),
-            )
-        );
+        // FIX Minor: mutex around the actual refresh call — without it, two concurrent
+        // requests that both missed the cache above both hit Google's token endpoint at
+        // the same moment. The loser waits briefly for the winner's freshly-cached token
+        // instead of also making its own redundant request; if nothing shows up in time
+        // it proceeds to refresh itself anyway (never deadlocks).
+        $lock_key = 'sheetsync_token_refresh_lock_oauth';
+        $got_lock = function_exists( 'sheetsync_acquire_token_refresh_lock' )
+            && sheetsync_acquire_token_refresh_lock( $lock_key );
 
-        if ( is_wp_error( $response ) ) {
-            throw new RuntimeException( esc_html( $response->get_error_message() ) );
-        }
-
-        $body = json_decode( wp_remote_retrieve_body( $response ), true );
-        if ( empty( $body['access_token'] ) ) {
-            $error_code = isset( $body['error'] ) ? (string) $body['error'] : '';
-            if ( in_array( $error_code, array( 'invalid_grant', 'unauthorized_client' ), true ) ) {
-                sheetsync_audit_log(
-                    'oauth_refresh_failed',
-                    array( 'error' => $error_code ),
-                    null,
-                    'oauth'
-                );
-                self::disconnect();
+        if ( ! $got_lock ) {
+            for ( $i = 0; $i < 8; $i++ ) {
+                usleep( 250000 );
+                $cached_enc = get_transient( 'sheetsync_oauth_access_token' );
+                if ( is_string( $cached_enc ) && $cached_enc !== '' ) {
+                    $cached = SheetSync_Encryptor::decrypt( $cached_enc );
+                    if ( $cached !== '' ) {
+                        self::$access_token = $cached;
+                        return $cached;
+                    }
+                }
             }
-            $msg = $body['error_description'] ?? __( 'Could not refresh OAuth token.', 'sheetsync-for-woocommerce' );
-            throw new RuntimeException( esc_html( (string) $msg ) );
         }
 
-        if ( ! empty( $body['refresh_token'] ) ) {
-            update_option( 'sheetsync_oauth_refresh_token', SheetSync_Encryptor::encrypt( (string) $body['refresh_token'] ), false );
-        }
-        update_option( 'sheetsync_oauth_last_refresh_at', time(), false );
+        try {
+            $response = wp_remote_post(
+                'https://oauth2.googleapis.com/token',
+                array(
+                    'timeout' => 30,
+                    'body'    => array(
+                        'client_id'     => self::get_client_id(),
+                        'client_secret' => self::get_client_secret(),
+                        'refresh_token' => $refresh,
+                        'grant_type'    => 'refresh_token',
+                    ),
+                )
+            );
 
-        self::$access_token  = (string) $body['access_token'];
-        self::$token_expires = time() + (int) ( $body['expires_in'] ?? 3600 );
-        set_transient( 'sheetsync_oauth_access_token', SheetSync_Encryptor::encrypt( self::$access_token ), (int) ( $body['expires_in'] ?? 3600 ) - 60 );
+            if ( is_wp_error( $response ) ) {
+                throw new RuntimeException( esc_html( $response->get_error_message() ) );
+            }
+
+            $body = json_decode( wp_remote_retrieve_body( $response ), true );
+            if ( empty( $body['access_token'] ) ) {
+                $error_code = isset( $body['error'] ) ? (string) $body['error'] : '';
+                if ( in_array( $error_code, array( 'invalid_grant', 'unauthorized_client' ), true ) ) {
+                    sheetsync_audit_log(
+                        'oauth_refresh_failed',
+                        array( 'error' => $error_code ),
+                        null,
+                        'oauth'
+                    );
+                    self::disconnect();
+                }
+                $msg = $body['error_description'] ?? __( 'Could not refresh OAuth token.', 'sheetsync-for-woocommerce' );
+                throw new RuntimeException( esc_html( (string) $msg ) );
+            }
+
+            if ( ! empty( $body['refresh_token'] ) ) {
+                update_option( 'sheetsync_oauth_refresh_token', SheetSync_Encryptor::encrypt( (string) $body['refresh_token'] ), false );
+            }
+            update_option( 'sheetsync_oauth_last_refresh_at', time(), false );
+
+            self::$access_token  = (string) $body['access_token'];
+            self::$token_expires = time() + (int) ( $body['expires_in'] ?? 3600 );
+            set_transient( 'sheetsync_oauth_access_token', SheetSync_Encryptor::encrypt( self::$access_token ), (int) ( $body['expires_in'] ?? 3600 ) - 60 );
+        } finally {
+            if ( $got_lock && function_exists( 'sheetsync_release_token_refresh_lock' ) ) {
+                sheetsync_release_token_refresh_lock( $lock_key );
+            }
+        }
 
         return self::$access_token;
     }

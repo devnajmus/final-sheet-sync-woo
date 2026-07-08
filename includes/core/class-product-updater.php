@@ -19,15 +19,17 @@ class SheetSync_Product_Updater {
     private array $maps;
 
     public static function is_internal_update(): bool {
-        return self::$internal_update
-            || ( defined( 'SHEETSYNC_DOING_PRODUCT_UPDATE' ) && SHEETSYNC_DOING_PRODUCT_UPDATE );
+        return self::$internal_update;
     }
 
+    // FIX Critical: previously also OR'd in a `SHEETSYNC_DOING_PRODUCT_UPDATE` constant
+    // set by this method. PHP constants can't be undefined, so the first internal update
+    // in a process (e.g. one row of a sheet import) permanently pinned this to true for
+    // the rest of the process — silently suppressing every push trigger (two-way sync,
+    // stock guard) for every other product touched afterward, including in the same
+    // Action Scheduler batch. The static bool alone is the correct, resettable guard.
     public static function flag_internal_update( bool $flag ): void {
         self::$internal_update = $flag;
-        if ( $flag && ! defined( 'SHEETSYNC_DOING_PRODUCT_UPDATE' ) ) {
-            define( 'SHEETSYNC_DOING_PRODUCT_UPDATE', true );
-        }
     }
 
     /** @var array<string, int> Per-request SKU → product ID cache (lazy lookups). */
@@ -364,8 +366,11 @@ class SheetSync_Product_Updater {
             $this->revalidate_stock_guard_before_save( $product, $connection_id );
 
             self::flag_internal_update( true );
-            $this->save_product_with_retry( $product );
-            self::flag_internal_update( false );
+            try {
+                $this->save_product_with_retry( $product );
+            } finally {
+                self::flag_internal_update( false );
+            }
 
             $this->apply_images_to_product( $product, $image_data );
 
@@ -466,8 +471,11 @@ class SheetSync_Product_Updater {
             $this->revalidate_stock_guard_before_save( $product, $connection_id );
 
             self::flag_internal_update( true );
-            $this->save_product_with_retry( $product );
-            self::flag_internal_update( false );
+            try {
+                $this->save_product_with_retry( $product );
+            } finally {
+                self::flag_internal_update( false );
+            }
 
             $this->apply_images_to_product( $product, $image_data );
 
@@ -598,8 +606,11 @@ class SheetSync_Product_Updater {
         if ( $defer && class_exists( 'SheetSync_Media_Queue', false ) ) {
             if ( $product->get_id() <= 0 ) {
                 self::flag_internal_update( true );
-                $this->save_product_with_retry( $product );
-                self::flag_internal_update( false );
+                try {
+                    $this->save_product_with_retry( $product );
+                } finally {
+                    self::flag_internal_update( false );
+                }
             }
             $connection_id = class_exists( 'SheetSync_Import_Row_Service', false )
                 ? SheetSync_Import_Row_Service::get_current_connection_id()
@@ -615,8 +626,11 @@ class SheetSync_Product_Updater {
 
         $this->apply_updates( $product, $image_data );
         self::flag_internal_update( true );
-        $this->save_product_with_retry( $product );
-        self::flag_internal_update( false );
+        try {
+            $this->save_product_with_retry( $product );
+        } finally {
+            self::flag_internal_update( false );
+        }
     }
 
     /**
@@ -817,6 +831,30 @@ class SheetSync_Product_Updater {
                         $product->set_stock_quantity( 0 );
                         if ( ! isset( $this->maps['_stock_status'] ) ) {
                             $product->set_stock_status( 'outofstock' );
+                        }
+                    }
+                    break;
+                }
+                // FIX Major: mirror the is_numeric() guard the price fields above already
+                // have — without it a malformed cell ("N/A", "#REF!", stray text) cast to
+                // (int) 0 and silently zeroed live stock, flipping the product outofstock.
+                if ( ! is_numeric( trim( $value ) ) ) {
+                    if ( class_exists( 'SheetSync_Import_Row_Service', false ) ) {
+                        $conn_id = SheetSync_Import_Row_Service::get_current_connection_id();
+                        if ( $conn_id > 0 ) {
+                            SheetSync_Import_Row_Service::log_import_issue(
+                                $conn_id,
+                                'INVALID_STOCK',
+                                sprintf(
+                                    /* translators: 1: raw stock cell, 2: SKU */
+                                    __( 'Invalid stock value "%1$s" for SKU %2$s — value ignored.', 'sheetsync-for-woocommerce' ),
+                                    $value,
+                                    $product->get_sku() ?: __( '(no SKU)', 'sheetsync-for-woocommerce' )
+                                ),
+                                'warn',
+                                0,
+                                $product->get_sku() ?: $value
+                            );
                         }
                     }
                     break;
@@ -1040,6 +1078,29 @@ class SheetSync_Product_Updater {
     }
 
     /**
+     * FIX Minor: wp_get_attachment_url() returns false (cast to '') both when a product
+     * genuinely has no image and when it has an image ID referencing a deleted
+     * attachment — indistinguishable in the exported sheet cell either way (fails safe,
+     * no exception), but previously silent, making the broken-reference case
+     * undiagnosable from support logs. Debug-level only (opt-in verbosity) since a
+     * bulk export could otherwise flood the log table with one line per affected product.
+     */
+    private static function export_product_image_url( WC_Product $product ): string {
+        $image_id = (int) $product->get_image_id();
+        $url      = $image_id > 0 ? wp_get_attachment_url( $image_id ) : '';
+        if ( $image_id > 0 && ( false === $url || '' === $url ) && class_exists( 'SheetSync_Logger', false ) ) {
+            SheetSync_Logger::debug(
+                sprintf(
+                    'Product #%1$d references image attachment #%2$d, which no longer resolves to a URL (likely deleted) — exporting an empty image cell.',
+                    $product->get_id(),
+                    $image_id
+                )
+            );
+        }
+        return (string) $url;
+    }
+
+    /**
      * Comma-separated child SKUs (or id:123) for grouped products.
      */
     public static function export_grouped_child_skus( WC_Product $product ): string {
@@ -1113,7 +1174,7 @@ class SheetSync_Product_Updater {
             '_width'          => (string) $product->get_width(),
             '_height'         => (string) $product->get_height(),
             '_product_type'   => (string) $product->get_type(),
-            '_product_image'  => (string) wp_get_attachment_url( $product->get_image_id() ),
+            '_product_image'  => self::export_product_image_url( $product ),
             '_gallery_images' => implode( ', ', array_filter( array_map(
                 'wp_get_attachment_url', $product->get_gallery_image_ids()
             ) ) ),

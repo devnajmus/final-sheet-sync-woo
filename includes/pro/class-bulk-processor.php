@@ -594,7 +594,11 @@ class SheetSync_Bulk_Processor {
             }
 
             $row_data   = $updater->product_to_row( $product );
-            $values[]   = $row_data;
+            // Formula-injection guard (CWE-1236) at the write boundary only — hashes
+            // below use the raw row so they keep matching Sheets read-back values.
+            $values[]   = function_exists( 'sheetsync_sanitize_spreadsheet_cell' )
+                ? array_map( 'sheetsync_sanitize_spreadsheet_cell', $row_data )
+                : $row_data;
             $row_ids[]  = $product_id;
             $map_rows[] = array(
                 'product_id'      => $product_id,
@@ -1361,6 +1365,15 @@ class SheetSync_Bulk_Processor {
         $start_row  = isset( $_POST['start_row'] ) ? max( 0, absint( $_POST['start_row'] ) ) : 0;
         $init_batch = empty( $export_cursor ) && $start_row <= 0;
 
+        // FIX Major: guard against concurrent multi-batch export runs for the same
+        // connection — see sheetsync_acquire_bulk_export_session() doc comment.
+        if ( function_exists( 'sheetsync_acquire_bulk_export_session' )
+            && ! sheetsync_acquire_bulk_export_session( $connection_id, $init_batch ) ) {
+            wp_send_json_error(
+                array( 'message' => __( 'Another export is already running for this connection.', 'sheetsync-for-woocommerce' ) )
+            );
+        }
+
         $result = self::run_catalog_export_batches(
             $connection_id,
             array(
@@ -1371,6 +1384,13 @@ class SheetSync_Bulk_Processor {
                 'resume_from_transient' => true,
             )
         );
+
+        if ( function_exists( 'sheetsync_release_bulk_export_session' ) && ( $result['done'] ?? true ) ) {
+            // Fully complete or outright failed — release so a retry/new run isn't blocked.
+            // Still-in-progress ('has_more'/'partial', done === false) keeps the lock held
+            // for the next batch call.
+            sheetsync_release_bulk_export_session( $connection_id );
+        }
 
         if ( ! empty( $result['success'] ) || ! empty( $result['partial'] ) ) {
             wp_send_json_success( $result );

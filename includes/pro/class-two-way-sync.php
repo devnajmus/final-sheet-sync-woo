@@ -17,6 +17,12 @@ class SheetSync_Two_Way_Sync {
         add_action( 'woocommerce_update_product', array( $this, 'on_product_updated' ), 20, 1 );
         add_action( 'woocommerce_new_product', array( $this, 'on_product_updated' ), 20, 1 );
         add_action( 'woocommerce_product_set_stock', array( $this, 'on_stock_changed' ), 20, 1 );
+        // FIX Major (missed trigger): variation-level stock changes (checkout, admin
+        // Variations metabox, REST) never fired woocommerce_product_set_stock, so a
+        // variable product's stock in the sheet went stale until something else touched
+        // the parent. SheetSync_Stock_Guard already hooks both events for its own
+        // versioning — this class only hooked one of the two.
+        add_action( 'woocommerce_variation_set_stock', array( $this, 'on_stock_changed' ), 20, 1 );
     }
 
     public function on_product_updated( int $product_id ): void {

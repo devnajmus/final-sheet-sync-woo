@@ -31,7 +31,7 @@ class SheetSync_Product_Resolver {
 	): ?WC_Product {
 		if ( ! empty( $data['product_id'] ) ) {
 			$product = wc_get_product( absint( $data['product_id'] ) );
-			if ( $product ) {
+			if ( $product && self::product_id_binding_is_plausible( $product, $data ) ) {
 				return $product;
 			}
 		}
@@ -183,6 +183,59 @@ class SheetSync_Product_Resolver {
 
 		$product = wc_get_product( $parent_id );
 		return ( $product && $product->is_type( 'variable' ) ) ? $parent_id : 0;
+	}
+
+	/**
+	 * FIX Major (wrong-row overwrite): the Product ID column is deliberately the
+	 * highest-priority match (so merchants can rename SKU/title without breaking
+	 * identity), but it used to be trusted with zero cross-checking — a copy/paste
+	 * error, a partial column sort, or a mistyped ID cell silently applied one row's
+	 * price/stock/description to a completely unrelated product. Sanity-check: when the
+	 * row also carries a SKU that (a) differs from the target product's SKU AND
+	 * (b) belongs to a DIFFERENT existing product, the row's identity cells contradict
+	 * each other — fall through to the SKU/title strategies instead of overwriting.
+	 * An intentional SKU rename (row SKU matches no other product) still resolves via
+	 * Product ID exactly as before.
+	 *
+	 * @param array<string, string> $data Mapped row values.
+	 */
+	private static function product_id_binding_is_plausible( WC_Product $product, array $data ): bool {
+		if ( empty( $data['_sku'] ) ) {
+			return true;
+		}
+		$row_sku  = sanitize_text_field( (string) $data['_sku'] );
+		$prod_sku = (string) $product->get_sku();
+		if ( $row_sku === '' || strcasecmp( $row_sku, $prod_sku ) === 0 ) {
+			return true;
+		}
+
+		$other_id = (int) wc_get_product_id_by_sku( $row_sku );
+		if ( $other_id <= 0 || $other_id === (int) $product->get_id() ) {
+			// SKU is unclaimed (likely an intentional rename) — trust the Product ID.
+			return true;
+		}
+		// For variation rows, the row SKU may legitimately belong to the parent.
+		if ( $product->is_type( 'variation' ) && $other_id === (int) $product->get_parent_id() ) {
+			return true;
+		}
+
+		if ( class_exists( 'SheetSync_Logger', false ) ) {
+			SheetSync_Logger::log(
+				0,
+				'import',
+				'partial',
+				0,
+				1,
+				sprintf(
+					/* translators: 1: product id from the sheet row, 2: SKU from the sheet row, 3: product id that owns that SKU */
+					__( 'Sheet row identity mismatch: Product ID %1$d ignored because the row\'s SKU "%2$s" belongs to product #%3$d — matched by SKU instead. Fix the Product ID cell if this is unintended.', 'sheetsync-for-woocommerce' ),
+					(int) $data['product_id'],
+					$row_sku,
+					$other_id
+				)
+			);
+		}
+		return false;
 	}
 
 	/**

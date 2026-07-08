@@ -2103,6 +2103,22 @@ class SheetSync_Pro_Admin {
         }
 
         $result = SheetSync_Conflict_Resolver::resolve_queued_conflict( $connection_id, $map_id, $resolution );
+
+        // FIX Major (no user attribution): conflict resolution previously had no audit
+        // trail at all — no way to answer "who decided WooCommerce/sheet wins" later.
+        if ( function_exists( 'sheetsync_audit_log' ) ) {
+            sheetsync_audit_log(
+                'conflict_resolved',
+                array(
+                    'map_id'     => $map_id,
+                    'resolution' => $resolution,
+                    'success'    => (bool) ( $result['success'] ?? false ),
+                ),
+                $connection_id,
+                'connection'
+            );
+        }
+
         if ( ! $result['success'] ) {
             wp_send_json_error( $result );
         }
@@ -2131,6 +2147,21 @@ class SheetSync_Pro_Admin {
             $connection_id,
             $map_ids
         );
+
+        // FIX Major (no user attribution): conflict resolution previously had no audit
+        // trail at all — no way to answer "who decided WooCommerce/sheet wins" later.
+        if ( function_exists( 'sheetsync_audit_log' ) ) {
+            sheetsync_audit_log(
+                'conflicts_bulk_resolved',
+                array(
+                    'resolution' => $resolution,
+                    'map_ids'    => $map_ids,
+                    'resolved'   => (int) ( $result['resolved'] ?? 0 ),
+                ),
+                $connection_id > 0 ? $connection_id : null,
+                'connection'
+            );
+        }
 
         if ( empty( $result['success'] ) && (int) ( $result['resolved'] ?? 0 ) < 1 ) {
             wp_send_json_error( $result );
@@ -2387,6 +2418,24 @@ class SheetSync_Pro_Admin {
             SheetSync_Logger::log( $connection_id, 'manual', 'error', 0, 0, $error_msg );
             wp_send_json_error( array( 'message' => esc_html( $error_msg ) ) );
             return;
+        }
+
+        // FIX Major (no user attribution): manual sync triggers previously only wrote to
+        // SheetSync_Logger, whose table has no user_id/ip_address column — there was no
+        // way to answer "which admin triggered this push" from any log.
+        if ( function_exists( 'sheetsync_audit_log' ) ) {
+            sheetsync_audit_log(
+                'manual_sync_triggered',
+                array(
+                    'intent'    => $intent,
+                    'direction' => $options['sync_job_direction'],
+                    'strategy'  => $options['sync_strategy'],
+                    'job_id'    => (int) ( $result['job_id'] ?? 0 ),
+                    'success'   => (bool) ( $result['success'] ?? false ),
+                ),
+                $connection_id,
+                'connection'
+            );
         }
 
         if ( $result['success'] || ( ! empty( $result['job_id'] ) && ( ! empty( $result['async'] ) || ! empty( $result['show_progress'] ) || (int) ( $result['processed'] ?? 0 ) > 0 ) ) ) {

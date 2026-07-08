@@ -154,6 +154,32 @@ class SheetSync_Failed_Ops_Service {
 	}
 
 	/**
+	 * FIX Major (data-staleness): queue a blank-out of a single sheet row — used when a
+	 * WooCommerce product/variation is deleted or trashed so the row doesn't linger with
+	 * stale data forever (previously nothing ever cleared it; see
+	 * sheetsync_handle_product_delete_for_maps()). Deduped per (connection_id, sheet_row)
+	 * so repeated deletes of the same row collapse into one retry entry.
+	 */
+	public function enqueue_clear_row( int $connection_id, int $sheet_row, string $reason ): int {
+		if ( ! function_exists( 'sheetsync_failed_ops_enabled' ) || ! sheetsync_failed_ops_enabled() ) {
+			return 0;
+		}
+		if ( $connection_id < 1 || $sheet_row < 1 ) {
+			return 0;
+		}
+
+		return $this->repo->upsert(
+			array(
+				'connection_id' => $connection_id,
+				'op_type'       => 'clear_row',
+				'dedupe_key'    => 'clear_row:' . $sheet_row,
+				'payload'       => array( 'sheet_row' => $sheet_row ),
+				'last_error'    => $reason,
+			)
+		);
+	}
+
+	/**
 	 * Clear a pending product pull read retry after inline/job success at the same offset.
 	 */
 	public function resolve_pull_read( int $connection_id, int $offset ): void {
@@ -217,6 +243,7 @@ class SheetSync_Failed_Ops_Service {
 						'pull_read'                  => $this->retry_pull_read_op( $conn, $connection_id, $payload, $deadline, $job_id ),
 						'order_pull_read'            => $this->retry_order_pull_read_op( $conn, $payload, $deadline, $job_id ),
 						'order_push'                 => $this->retry_order_push_op( $conn, $payload, $deadline, $job_id ),
+						'clear_row'                  => $this->retry_clear_row_op( $conn, $connection_id, $payload ),
 						default                      => false,
 					};
 
@@ -328,6 +355,36 @@ class SheetSync_Failed_Ops_Service {
 		);
 
 		return ( (int) ( $result['processed'] ?? 0 ) ) > 0 && empty( $result['failed_ids'] );
+	}
+
+	/**
+	 * Blank a single sheet row (product deleted/trashed in WooCommerce). Mirrors the
+	 * trailing-range clear in SheetSync_Bulk_Processor::finalize_catalog_export(), but
+	 * targets one arbitrary row instead of a trailing block.
+	 *
+	 * @param array<string, mixed> $payload
+	 */
+	private function retry_clear_row_op( object $conn, int $connection_id, array $payload ): bool {
+		$sheet_row = (int) ( $payload['sheet_row'] ?? 0 );
+		if ( $sheet_row < 1 || empty( $conn->spreadsheet_id ) || empty( $conn->sheet_name )
+			|| ! class_exists( 'SheetSync_Field_Mapper', false ) || ! class_exists( 'SheetSync_Sheets_Client', false ) ) {
+			return false;
+		}
+
+		$maps = SheetSync_Field_Mapper::get_maps_for_sync( $connection_id, $conn );
+		if ( empty( $maps ) ) {
+			return false;
+		}
+
+		$end_col = SheetSync_Field_Mapper::max_column_letter( $maps );
+		$range   = SheetSync_Sheets_Client::tab_range(
+			$conn->sheet_name,
+			'A' . $sheet_row . ':' . $end_col . $sheet_row
+		);
+
+		( new SheetSync_Sheets_Client() )->clear_range( $conn->spreadsheet_id, $range );
+
+		return true;
 	}
 
 	/**

@@ -78,6 +78,15 @@ class SheetSync_Enterprise_Loader {
 			new SheetSync_Product_Map_Reconciliation();
 			SheetSync_External_Cron::init();
 			add_action( 'before_delete_post', 'sheetsync_handle_product_delete_for_maps', 10, 2 );
+			// FIX Major: trash/untrash never reached the sheet before (wp_trash_post()
+			// bypasses WC_Product::save(), so woocommerce_update_product never fires).
+			add_action( 'wp_trash_post', 'sheetsync_handle_product_trash_for_maps', 10, 1 );
+			add_action( 'untrash_post', 'sheetsync_handle_product_untrash_for_maps', 10, 1 );
+			// FIX Major: category/tag renames and deletions never touched
+			// post_modified_gmt, so the incremental push scan silently never re-exported
+			// already-synced products' stale term names.
+			add_action( 'edited_term', 'sheetsync_handle_product_term_edited', 10, 3 );
+			add_action( 'delete_term', 'sheetsync_handle_product_term_deleted', 10, 5 );
 		}
 
 		if ( defined( 'WP_CLI' ) && WP_CLI ) {

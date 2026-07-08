@@ -665,6 +665,31 @@ class SheetSync_Product_Map_Repository {
 	}
 
 	/**
+	 * All sheet-row mappings for a product across every connection (used to clear the
+	 * corresponding sheet row before the map itself is deleted/orphaned on WC-side
+	 * delete or trash — see sheetsync_handle_product_delete_for_maps()).
+	 *
+	 * @return array<int, object{connection_id:int, sheet_row:int, external_key:string}>
+	 */
+	public function find_all_by_product_id( int $product_id ): array {
+		global $wpdb;
+
+		if ( $product_id <= 0 ) {
+			return array();
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT connection_id, sheet_row, external_key FROM {$this->table} WHERE product_id = %d AND sheet_row > 0",
+				$product_id
+			)
+		);
+
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
 	 * Remove all row maps for a deleted product (every connection).
 	 *
 	 * @return int Rows deleted.
@@ -1573,10 +1598,16 @@ class SheetSync_Product_Map_Repository {
 		}
 
 		global $wpdb;
+		// FIX Major (scale): this used to COUNT(*) against wp_postmeta, which has no
+		// index on meta_value — a scan of every _sku row in the store, executed once
+		// per imported row (effectively O(n²) on a full-catalog sync). WooCommerce
+		// maintains wc_product_meta_lookup with an indexed sku column (present since
+		// WC 3.6, well below this plugin's minimum) — same product+variation coverage,
+		// answered from the index.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$count = (int) $wpdb->get_var(
 			$wpdb->prepare(
-				"SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_key = '_sku' AND meta_value = %s",
+				"SELECT COUNT(*) FROM {$wpdb->prefix}wc_product_meta_lookup WHERE sku = %s",
 				$sku
 			)
 		);

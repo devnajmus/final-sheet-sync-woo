@@ -36,19 +36,44 @@ class SheetSync_Stock_Guard {
 		add_action( 'woocommerce_variation_set_stock', array( __CLASS__, 'handle_wc_stock_quantity_change' ), 5, 1 );
 
 		// Order lifecycle adjustments (covers paths that may not always re-fire set_stock).
-		add_action( 'woocommerce_reduce_order_stock', array( __CLASS__, 'handle_wc_stock_quantity_change' ), 5, 1 );
-		add_action( 'woocommerce_restore_order_stock', array( __CLASS__, 'handle_wc_stock_quantity_change' ), 5, 1 );
+		// FIX Minor (dead code): these hooks fire with a WC_Order, never a WC_Product —
+		// routing them to handle_wc_stock_quantity_change() meant its instanceof guard
+		// returned immediately on every call, so the claimed order-level coverage never
+		// existed. Route them to a dedicated handler that bumps the version for each
+		// line item's product instead.
+		add_action( 'woocommerce_reduce_order_stock', array( __CLASS__, 'handle_wc_order_stock_change' ), 5, 1 );
+		add_action( 'woocommerce_restore_order_stock', array( __CLASS__, 'handle_wc_order_stock_change' ), 5, 1 );
+	}
+
+	/**
+	 * Bump stock versions for every product on an order after order-level stock
+	 * reduction/restoration (fires with a WC_Order).
+	 *
+	 * @param mixed $order
+	 */
+	public static function handle_wc_order_stock_change( $order ): void {
+		if ( ! $order instanceof WC_Order ) {
+			return;
+		}
+		foreach ( $order->get_items( 'line_item' ) as $item ) {
+			if ( ! $item instanceof WC_Order_Item_Product ) {
+				continue;
+			}
+			$product = $item->get_product();
+			if ( $product instanceof WC_Product ) {
+				self::handle_wc_stock_quantity_change( $product );
+			}
+		}
 	}
 
 	/**
 	 * Bump stock version after a WooCommerce-side quantity change (never during sheet import).
 	 *
-	 * This is hooked to both product-level hooks (woocommerce_product_set_stock,
-	 * woocommerce_variation_set_stock — fire with a WC_Product) and order-level hooks
-	 * (woocommerce_reduce_order_stock, woocommerce_restore_order_stock — fire with a WC_Order).
-	 * The param MUST stay untyped: a WC_Product type-hint throws a TypeError before the
-	 * instanceof check below can run, fatal-erroring every order stock reduction/restoration
-	 * (e.g. every "processing" transition after checkout) while this plugin is active.
+	 * Hooked to the product-level hooks (woocommerce_product_set_stock,
+	 * woocommerce_variation_set_stock — fire with a WC_Product) and called per line-item
+	 * product by handle_wc_order_stock_change(). The param stays untyped defensively:
+	 * third-party code has been observed firing these hooks with unexpected payloads, and
+	 * a WC_Product type-hint would throw a TypeError before the instanceof check can run.
 	 *
 	 * @param mixed $product
 	 */

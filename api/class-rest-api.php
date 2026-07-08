@@ -591,6 +591,25 @@ class SheetSync_REST_API {
 
         $result = SheetSync_Sync_Orchestrator::start( $connection_id, $intent, $options );
 
+        // FIX Major (no user attribution): manual sync triggers previously only wrote to
+        // SheetSync_Logger, whose table has no user_id/ip_address column — there was no
+        // way to answer "which user triggered this push" from any log.
+        if ( function_exists( 'sheetsync_audit_log' ) ) {
+            sheetsync_audit_log(
+                'manual_sync_triggered',
+                array(
+                    'intent'    => $intent,
+                    'direction' => $options['sync_job_direction'],
+                    'strategy'  => $options['sync_strategy'],
+                    'job_id'    => (int) ( $result['job_id'] ?? 0 ),
+                    'success'   => (bool) ( $result['success'] ?? false ),
+                    'source'    => 'rest_api',
+                ),
+                $connection_id,
+                'connection'
+            );
+        }
+
         if ( ! empty( $result['success'] ) || ! empty( $result['job_id'] ) ) {
             return new WP_REST_Response( $result, 200 );
         }

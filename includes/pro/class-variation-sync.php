@@ -500,6 +500,10 @@ class SheetSync_Variation_Sync {
 			SheetSync_Product_Updater::flag_internal_update( false );
 			return 'updated';
 		} catch ( Exception $e ) {
+			// FIX Critical: reset the flag here too — without it, a save() failure mid-sync
+			// left internal_update stuck true for the rest of the process, silently
+			// suppressing push triggers for every other product touched afterward.
+			SheetSync_Product_Updater::flag_internal_update( false );
 			self::set_message( 'Variable parent sync: ' . $e->getMessage() );
 			SheetSync_Logger::error( self::$last_message );
 			return 'error';
@@ -672,6 +676,11 @@ class SheetSync_Variation_Sync {
 							$variation->set_stock_status( (int) $raw_stock > 0 ? 'instock' : 'outofstock' );
 						}
 					} else {
+						// FIX Major: also drop the tainted value from $data — it previously
+						// survived strip_variable_only_keys() and flowed into the second
+						// apply_updates() call below, whose unguarded (int) cast applied
+						// the "ignored" value as stock 0 anyway, contradicting this log.
+						unset( $data['_stock'] );
 						SheetSync_Logger::log(
 							$conn_id > 0 ? $conn_id : null,
 							'import',
@@ -795,6 +804,10 @@ class SheetSync_Variation_Sync {
 
 			return 'updated';
 		} catch ( Exception $e ) {
+			// FIX Critical: reset the flag here too — without it, a save() failure mid-sync
+			// left internal_update stuck true for the rest of the process, silently
+			// suppressing push triggers for every other product touched afterward.
+			SheetSync_Product_Updater::flag_internal_update( false );
 			self::set_message( 'Variation sync error: ' . $e->getMessage() );
 			SheetSync_Logger::error( self::$last_message );
 			return 'error';

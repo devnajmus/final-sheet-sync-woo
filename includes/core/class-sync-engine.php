@@ -12,8 +12,6 @@ if ( ! class_exists( 'SheetSync_Sync_Engine' ) ) :
 
 class SheetSync_Sync_Engine {
 
-    private const BATCH_SIZE = 50;
-
     /**
      * Run a full sync for a connection.
      *
@@ -447,6 +445,8 @@ class SheetSync_Sync_Engine {
             : null;
         $legacy_lock = false;
         $hold_lock   = false;
+        $run_mutex   = false;
+        $mutex_key   = 'sheetsync_legacy_pull_run_' . $connection_id;
 
         if ( $state_repo ) {
             $state_row = $state_repo->get( $connection_id );
@@ -459,11 +459,37 @@ class SheetSync_Sync_Engine {
                 );
             }
 
+            // FIX Major (concurrent duplicate runs): the resume branch below treats
+            // "offset > 0 and connection lock held" as permission to proceed — but a
+            // second request (double-clicked Sync Now, stale tab retry) observes the
+            // exact same state while the first resume is still executing, and both
+            // would enter the read/process loop against the same rows. The connection
+            // lock is deliberately held *between* resumes (so job-engine syncs can't
+            // start mid-resume), so it cannot distinguish "run executing right now"
+            // from "run paused awaiting resume". Claim a per-run mutex for the
+            // duration of this request; released in the finally below on every exit,
+            // and self-expiring (300s < the 360s lock TTL) if PHP dies mid-run.
+            if ( function_exists( 'sheetsync_acquire_token_refresh_lock' ) ) {
+                if ( ! sheetsync_acquire_token_refresh_lock( $mutex_key, 300 ) ) {
+                    $msg = __( 'Another sync is already running for this connection.', 'sheetsync-for-woocommerce' );
+                    SheetSync_Logger::log( $connection_id, 'manual', 'error', 0, 0, $msg );
+                    return array(
+                        'success' => false,
+                        'message' => $msg,
+                    );
+                }
+                $run_mutex = true;
+            }
+
             $is_resume = $offset > 0;
             if ( $is_resume && $state_repo->is_locked( $connection_id ) ) {
                 $state_repo->extend_lock( $connection_id, 360 );
                 $legacy_lock = true;
             } elseif ( ! $state_repo->acquire_lock( $connection_id, 360 ) ) {
+                if ( $run_mutex ) {
+                    sheetsync_release_token_refresh_lock( $mutex_key );
+                    $run_mutex = false;
+                }
                 $msg = __( 'Another sync is already running for this connection.', 'sheetsync-for-woocommerce' );
                 SheetSync_Logger::log( $connection_id, 'manual', 'error', 0, 0, $msg );
                 return array(
@@ -578,19 +604,35 @@ class SheetSync_Sync_Engine {
                 $tagged = SheetSync_Variation_Sync::sort_rows_parents_first( $chunk, $updater, $start_row );
             }
 
-            $chunk_advance = 0;
+            // FIX Major (resume progress): rows are processed parents-first (sorted out
+            // of sheet order), and most row outcomes exit via `continue` paths that never
+            // updated the old bottom-of-loop advance counter — worse, the deadline exit
+            // below used `break 2`, which skipped the offset-advance block entirely, so a
+            // mid-chunk timeout always rewound the resume offset to the chunk start and
+            // re-scanned up to a full chunk of already-handled rows on every resume. Track
+            // exactly which sheet rows finished and, on timeout, advance the resume offset
+            // by the contiguous prefix of handled rows — never past an unprocessed row
+            // (which the out-of-order processing would otherwise silently skip).
+            $handled_rows = array();
 
             foreach ( $tagged as $item ) {
                 if ( time() >= $deadline ) {
                     $timed_out = true;
+                    $advance   = 0;
+                    while ( isset( $handled_rows[ $start_row + $advance ] ) ) {
+                        ++$advance;
+                    }
+                    $offset += $advance;
                     break 2;
                 }
 
                 $row           = $item['row'];
                 $sheet_row_num = (int) $item['sheet_row'];
+                // Every iteration that passes the deadline gate finishes its row (all
+                // exits below are `continue` or fall-through) — safe to mark up front.
+                $handled_rows[ $sheet_row_num ] = true;
 
                 if ( empty( array_filter( $row, static fn( $v ) => $v !== '' && $v !== null ) ) ) {
-                    $chunk_advance = max( $chunk_advance, $sheet_row_num - $start_row + 1 );
                     continue;
                 }
                 $external_key = $hasher
@@ -616,7 +658,6 @@ class SheetSync_Sync_Engine {
                         );
                     }
                     ++$errors;
-                    $chunk_advance = max( $chunk_advance, $sheet_row_num - $start_row + 1 );
                     continue;
                 }
 
@@ -797,12 +838,6 @@ class SheetSync_Sync_Engine {
                     }
                 }
 
-                $chunk_advance = max( $chunk_advance, $sheet_row_num - $start_row + 1 );
-            }
-
-            if ( $timed_out ) {
-                $offset += max( 0, $chunk_advance );
-                break;
             }
 
             if ( $fetched < $batch_rows ) {
@@ -914,6 +949,9 @@ class SheetSync_Sync_Engine {
         );
 
         } finally {
+            if ( $run_mutex && function_exists( 'sheetsync_release_token_refresh_lock' ) ) {
+                sheetsync_release_token_refresh_lock( $mutex_key );
+            }
             if ( $legacy_lock && $state_repo && ! $hold_lock ) {
                 $state_repo->release_lock( $connection_id );
             }

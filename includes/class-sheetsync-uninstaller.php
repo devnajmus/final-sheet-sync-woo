@@ -27,6 +27,7 @@ class SheetSync_Uninstaller {
 			$wpdb->prefix . 'sheetsync_failed_ops',
 			$wpdb->prefix . 'sheetsync_audit_log',
 			$wpdb->prefix . 'sheetsync_rate_limits',
+			$wpdb->prefix . 'sheetsync_dirty_products',
 		);
 
 		// FIX C-4: stop the recurring Action Scheduler jobs before dropping the tables

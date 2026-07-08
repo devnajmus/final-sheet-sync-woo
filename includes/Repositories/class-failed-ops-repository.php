@@ -155,7 +155,7 @@ class SheetSync_Failed_Ops_Repository {
 
 		$table = $this->table();
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$row = $wpdb->get_row( $wpdb->prepare( "SELECT attempts, max_attempts FROM {$table} WHERE id = %d", $id ) );
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT connection_id, op_type, dedupe_key, attempts, max_attempts FROM {$table} WHERE id = %d", $id ) );
 		if ( ! $row ) {
 			return;
 		}
@@ -180,6 +180,30 @@ class SheetSync_Failed_Ops_Repository {
 			array( '%d', '%s', '%s', '%s', '%s' ),
 			array( '%d' )
 		);
+
+		// FIX Major (silent data loss): dead-lettering used to happen with zero
+		// admin-visible signal — the incremental-push watermark has already moved past
+		// the affected product, so once its retry op is marked 'failed' nothing will
+		// ever push that change again unless the product is edited. At minimum leave a
+		// durable error log entry so the Logs page shows exactly which op was given up.
+		if ( 'failed' === $status && class_exists( 'SheetSync_Logger', false ) ) {
+			SheetSync_Logger::log(
+				(int) $row->connection_id,
+				'retry',
+				'error',
+				0,
+				0,
+				sprintf(
+					/* translators: 1: operation type, 2: dedupe key identifying the row/product, 3: attempt count, 4: last error message */
+					__( 'Retry queue gave up on %1$s op (%2$s) after %3$d attempts: %4$s. The affected row will not be retried automatically — run a manual sync for this product/connection.', 'sheetsync-for-woocommerce' ),
+					(string) $row->op_type,
+					(string) $row->dedupe_key,
+					$attempts,
+					$error
+				),
+				1
+			);
+		}
 	}
 
 	public function count_pending( int $connection_id = 0 ): int {

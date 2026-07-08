@@ -764,14 +764,35 @@ if ( ! function_exists( 'sheetsync_acquire_job_mutex' ) ) {
 		}
 		$key = 'sheetsync_job_mutex_' . $job_id;
 		$ttl = max( 30, $ttl_seconds );
-		if ( wp_cache_add( $key, 1, 'sheetsync', $ttl ) ) {
-			return true;
+
+		// FIX Major: wp_cache_add() against WordPress's default non-persistent object
+		// cache is just a per-process PHP array — it "succeeds" for every new process, so
+		// on any site without a persistent cache backend (Redis/Memcached/APCu) this
+		// fast path returned true for virtually every concurrent Action Scheduler tick,
+		// and the real atomic add_option() guard below was never reached, i.e. no real
+		// mutual exclusion. Only trust it once a persistent cache is actually in use.
+		//
+		// FIX Major (follow-up): the cache path may only be used as a fast *rejection* —
+		// treating a successful wp_cache_add() as the acquired lock let a second process
+		// whose cache add failed fall through to the option path, claim the (never
+		// written) option, and hold the "mutex" alongside the cache winner. The option
+		// below is the single source of truth; the cache entry just short-circuits the
+		// common contended case without a DB round-trip.
+		$cache_claimed = false;
+		if ( wp_using_ext_object_cache() ) {
+			if ( ! wp_cache_add( $key, 1, 'sheetsync', $ttl ) ) {
+				return false;
+			}
+			$cache_claimed = true;
 		}
 
 		$opt_key = '_sheetsync_jm_' . $job_id;
 		$now     = time();
 		$held    = get_option( $opt_key );
 		if ( is_string( $held ) && $held !== '' && ( $now - (int) $held ) < $ttl ) {
+			if ( $cache_claimed ) {
+				wp_cache_delete( $key, 'sheetsync' );
+			}
 			return false;
 		}
 		if ( false !== $held ) {
@@ -781,7 +802,66 @@ if ( ! function_exists( 'sheetsync_acquire_job_mutex' ) ) {
 			return true;
 		}
 
+		if ( $cache_claimed ) {
+			wp_cache_delete( $key, 'sheetsync' );
+		}
 		return false;
+	}
+}
+
+if ( ! function_exists( 'sheetsync_acquire_token_refresh_lock' ) ) {
+	/**
+	 * FIX Minor: neither Google_Auth nor Google_OAuth's get_access_token() had any
+	 * locking around the actual token-refresh network call — two concurrent requests
+	 * that both see an expired/missing cached token both hit Google's token endpoint at
+	 * once. Short-lived mutex so the loser waits briefly for the winner's freshly-cached
+	 * token instead of also making its own redundant refresh call. Same
+	 * wp_using_ext_object_cache()-gated pattern as sheetsync_acquire_job_mutex() (a bare
+	 * wp_cache_add() on the default non-persistent cache "succeeds" for every new
+	 * process and provides no real exclusion).
+	 */
+	function sheetsync_acquire_token_refresh_lock( string $key, int $ttl_seconds = 15 ): bool {
+		$ttl = max( 5, $ttl_seconds );
+		// Same two-layer pattern as sheetsync_acquire_job_mutex(): the cache entry is
+		// only a fast rejection for the contended case — a successful wp_cache_add()
+		// must still claim the authoritative option below, otherwise the cache winner
+		// and an option claimant can hold the lock simultaneously.
+		$cache_claimed = false;
+		if ( wp_using_ext_object_cache() ) {
+			if ( ! wp_cache_add( $key, 1, 'sheetsync', $ttl ) ) {
+				return false;
+			}
+			$cache_claimed = true;
+		}
+
+		$opt_key = '_sheetsync_trl_' . md5( $key );
+		$now     = time();
+		$held    = get_option( $opt_key );
+		if ( is_string( $held ) && $held !== '' && ( $now - (int) $held ) < $ttl ) {
+			if ( $cache_claimed ) {
+				wp_cache_delete( $key, 'sheetsync' );
+			}
+			return false;
+		}
+		if ( false !== $held ) {
+			delete_option( $opt_key );
+		}
+		if ( add_option( $opt_key, (string) $now, '', 'no' ) ) {
+			return true;
+		}
+		if ( $cache_claimed ) {
+			wp_cache_delete( $key, 'sheetsync' );
+		}
+		return false;
+	}
+}
+
+if ( ! function_exists( 'sheetsync_release_token_refresh_lock' ) ) {
+	function sheetsync_release_token_refresh_lock( string $key ): void {
+		if ( wp_using_ext_object_cache() ) {
+			wp_cache_delete( $key, 'sheetsync' );
+		}
+		delete_option( '_sheetsync_trl_' . md5( $key ) );
 	}
 }
 
@@ -883,6 +963,65 @@ if ( ! function_exists( 'sheetsync_is_bulk_import_active' ) ) {
 		}
 		$stored = get_transient( sheetsync_bulk_import_lock_key( $connection_id ) );
 		return is_string( $stored ) && $stored !== '';
+	}
+}
+
+if ( ! function_exists( 'sheetsync_bulk_export_lock_key' ) ) {
+	function sheetsync_bulk_export_lock_key( int $connection_id ): string {
+		return 'sheetsync_bulk_export_' . max( 0, $connection_id );
+	}
+}
+
+if ( ! function_exists( 'sheetsync_acquire_bulk_export_session' ) ) {
+	/**
+	 * FIX Major: bulk import already guarded concurrent multi-batch AJAX runs for the
+	 * same connection (sheetsync_acquire_bulk_import_session(), atomic add_option() claim
+	 * on the first batch). Bulk export had no equivalent — two concurrent export requests
+	 * for the same connection (double-click, two admin tabs, a retried AJAX call racing
+	 * the original) could both resolve the same stale resume cursor and write overlapping
+	 * sheet ranges / race on product_map upserts. Mirrors the import lock's atomicity
+	 * without needing a client-supplied session id, since export batches are already
+	 * self-identifying via $init_batch (empty cursor + start_row <= 0).
+	 */
+	function sheetsync_acquire_bulk_export_session( int $connection_id, bool $is_first_batch ): bool {
+		if ( $connection_id < 1 ) {
+			return false;
+		}
+		$key = sheetsync_bulk_export_lock_key( $connection_id );
+
+		if ( $is_first_batch ) {
+			$opt_key = '_sheetsync_be_' . $connection_id;
+			$now     = time();
+			if ( ! add_option( $opt_key, (string) $now, '', 'no' ) ) {
+				$held = get_option( $opt_key );
+				if ( is_string( $held ) && $held !== '' && ( $now - (int) $held ) < HOUR_IN_SECONDS ) {
+					return false;
+				}
+				delete_option( $opt_key );
+				if ( ! add_option( $opt_key, (string) $now, '', 'no' ) ) {
+					return false;
+				}
+			}
+			set_transient( $key, 1, HOUR_IN_SECONDS );
+			return true;
+		}
+
+		// Continuing batch: only proceed if a session is still actually held (extend TTL).
+		if ( false === get_transient( $key ) ) {
+			return false;
+		}
+		set_transient( $key, 1, HOUR_IN_SECONDS );
+		return true;
+	}
+}
+
+if ( ! function_exists( 'sheetsync_release_bulk_export_session' ) ) {
+	function sheetsync_release_bulk_export_session( int $connection_id ): void {
+		if ( $connection_id < 1 ) {
+			return;
+		}
+		delete_transient( sheetsync_bulk_export_lock_key( $connection_id ) );
+		delete_option( '_sheetsync_be_' . $connection_id );
 	}
 }
 
@@ -999,23 +1138,214 @@ if ( ! function_exists( 'sheetsync_schedule_deferred_push' ) ) {
 }
 
 if ( ! function_exists( 'sheetsync_mark_product_dirty' ) ) {
+	/**
+	 * FIX Major (lost updates under concurrency): previously a get_transient() /
+	 * set_transient() read-modify-write on a shared per-connection blob — two concurrent
+	 * callers marking different products could race and one write would silently clobber
+	 * the other. INSERT...ON DUPLICATE KEY UPDATE against the PRIMARY KEY
+	 * (connection_id, product_id) is atomic at the DB engine level regardless of
+	 * concurrent callers, matching the pattern already used for sheetsync_rate_limits.
+	 */
 	function sheetsync_mark_product_dirty( int $connection_id, int $product_id ): void {
-		if ( $product_id < 1 ) {
+		if ( $product_id < 1 || $connection_id < 1 ) {
 			return;
 		}
-		$key   = 'sheetsync_dirty_products_' . $connection_id;
-		$dirty = get_transient( $key );
-		if ( ! is_array( $dirty ) ) {
-			$dirty = array();
-		}
-		$dirty[ $product_id ] = time();
-		set_transient( $key, $dirty, 15 * MINUTE_IN_SECONDS );
+		global $wpdb;
+		$table = SheetSync_Schema::table( 'dirty_products' );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		$wpdb->query(
+			$wpdb->prepare(
+				"INSERT INTO {$table} (connection_id, product_id, marked_at) VALUES (%d, %d, %s)
+				ON DUPLICATE KEY UPDATE marked_at = VALUES(marked_at)",
+				$connection_id,
+				$product_id,
+				current_time( 'mysql', true )
+			)
+		);
 
 		sheetsync_schedule_deferred_push(
 			$connection_id,
 			sheetsync_deferred_push_coalesce_seconds(),
 			true
 		);
+	}
+}
+
+if ( ! function_exists( 'sheetsync_mark_products_dirty_bulk' ) ) {
+	/**
+	 * Bulk variant of sheetsync_mark_product_dirty() — one multi-row upsert per 500
+	 * products instead of one query per product, and one deferred-push schedule call
+	 * for the whole batch. Used when many products need re-pushing at once (e.g. every
+	 * product in a renamed category — see sheetsync_handle_product_term_changed()).
+	 *
+	 * @param int[] $product_ids
+	 */
+	function sheetsync_mark_products_dirty_bulk( int $connection_id, array $product_ids ): void {
+		$product_ids = array_values( array_unique( array_filter( array_map( 'intval', $product_ids ) ) ) );
+		if ( $connection_id < 1 || empty( $product_ids ) ) {
+			return;
+		}
+		global $wpdb;
+		$table = SheetSync_Schema::table( 'dirty_products' );
+		$now   = current_time( 'mysql', true );
+
+		foreach ( array_chunk( $product_ids, 500 ) as $chunk ) {
+			$values = array();
+			$args   = array();
+			foreach ( $chunk as $pid ) {
+				$values[] = '(%d, %d, %s)';
+				$args[]   = $connection_id;
+				$args[]   = $pid;
+				$args[]   = $now;
+			}
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+			$wpdb->query(
+				$wpdb->prepare(
+					"INSERT INTO {$table} (connection_id, product_id, marked_at) VALUES " . implode( ',', $values ) . '
+					ON DUPLICATE KEY UPDATE marked_at = VALUES(marked_at)',
+					$args
+				)
+			);
+		}
+
+		sheetsync_schedule_deferred_push(
+			$connection_id,
+			sheetsync_deferred_push_coalesce_seconds(),
+			true
+		);
+	}
+}
+
+if ( ! function_exists( 'sheetsync_handle_product_term_changed' ) ) {
+	/**
+	 * FIX Major (missed trigger): renaming or deleting a product_cat/product_tag term
+	 * doesn't touch any product's post_modified_gmt, so the incremental push scan
+	 * (SheetSync_Push_To_Sheet_Service::get_modified_product_ids()) never picked up
+	 * already-synced products whose category/tag name changed — the sheet kept showing
+	 * the stale term name indefinitely. Mark every product currently in the term dirty
+	 * so the next deferred push re-exports its current category/tag list.
+	 *
+	 * @param int[] $object_ids Pre-resolved post IDs — pass these on delete (the term
+	 *                          relationships are gone by the time delete_term fires, so
+	 *                          get_objects_in_term() would return nothing); omit to look
+	 *                          them up via get_objects_in_term() (the rename case).
+	 */
+	function sheetsync_handle_product_term_changed( int $term_id, string $taxonomy, array $object_ids = array() ): void {
+		if ( ! in_array( $taxonomy, array( 'product_cat', 'product_tag' ), true ) ) {
+			return;
+		}
+		if ( empty( $object_ids ) ) {
+			$found      = get_objects_in_term( $term_id, $taxonomy );
+			$object_ids = is_array( $found ) ? $found : array();
+		}
+		$product_ids = array_values( array_unique( array_filter( array_map( 'intval', $object_ids ) ) ) );
+		if ( empty( $product_ids )
+			|| ! class_exists( 'SheetSync_Sync_Engine', false )
+			|| ! function_exists( 'sheetsync_mark_products_dirty_bulk' )
+			|| ! function_exists( 'sheetsync_connection_allows_push' )
+		) {
+			return;
+		}
+
+		// Cap per event so one admin request can't enqueue an unbounded number of rows
+		// for a catalog-spanning category; a full/bootstrap export always re-exports
+		// every term regardless, so this is a realtime-freshness bound, not a ceiling on
+		// correctness.
+		$product_ids = array_slice( $product_ids, 0, 2000 );
+
+		foreach ( SheetSync_Sync_Engine::get_active_connections( 'products' ) as $conn ) {
+			if ( sheetsync_connection_allows_push( $conn ) ) {
+				sheetsync_mark_products_dirty_bulk( (int) $conn->id, $product_ids );
+			}
+		}
+	}
+}
+
+if ( ! function_exists( 'sheetsync_handle_product_term_edited' ) ) {
+	function sheetsync_handle_product_term_edited( int $term_id, int $tt_id, string $taxonomy ): void {
+		sheetsync_handle_product_term_changed( $term_id, $taxonomy );
+	}
+}
+
+if ( ! function_exists( 'sheetsync_handle_product_term_deleted' ) ) {
+	/**
+	 * @param mixed $deleted_term
+	 * @param int[] $object_ids
+	 */
+	function sheetsync_handle_product_term_deleted( int $term_id, int $tt_id, string $taxonomy, $deleted_term, array $object_ids ): void {
+		sheetsync_handle_product_term_changed( $term_id, $taxonomy, $object_ids );
+	}
+}
+
+if ( ! function_exists( 'sheetsync_get_dirty_product_ids' ) ) {
+	/**
+	 * @return int[] Oldest-marked first, so a busy connection processes in FIFO order.
+	 */
+	function sheetsync_get_dirty_product_ids( int $connection_id, int $limit = 0 ): array {
+		if ( $connection_id < 1 ) {
+			return array();
+		}
+		global $wpdb;
+		$table = SheetSync_Schema::table( 'dirty_products' );
+		$sql   = "SELECT product_id FROM {$table} WHERE connection_id = %d ORDER BY marked_at ASC";
+		$args  = array( $connection_id );
+		if ( $limit > 0 ) {
+			$sql   .= ' LIMIT %d';
+			$args[] = $limit;
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		return array_map( 'intval', (array) $wpdb->get_col( $wpdb->prepare( $sql, $args ) ) );
+	}
+}
+
+if ( ! function_exists( 'sheetsync_count_dirty_products' ) ) {
+	function sheetsync_count_dirty_products( int $connection_id ): int {
+		if ( $connection_id < 1 ) {
+			return 0;
+		}
+		global $wpdb;
+		$table = SheetSync_Schema::table( 'dirty_products' );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE connection_id = %d", $connection_id ) );
+	}
+}
+
+if ( ! function_exists( 'sheetsync_clear_dirty_products' ) ) {
+	/**
+	 * Remove specific product IDs from the dirty queue once successfully pushed. Only
+	 * ever deletes rows this call explicitly names — never a blind "clear everything I
+	 * saw a moment ago", so a product marked dirty by a concurrent caller mid-batch is
+	 * left untouched and picked up on the next tick instead of being silently lost.
+	 *
+	 * @param int[] $product_ids
+	 */
+	function sheetsync_clear_dirty_products( int $connection_id, array $product_ids ): void {
+		$product_ids = array_values( array_unique( array_filter( array_map( 'intval', $product_ids ) ) ) );
+		if ( $connection_id < 1 || empty( $product_ids ) ) {
+			return;
+		}
+		global $wpdb;
+		$table        = SheetSync_Schema::table( 'dirty_products' );
+		$placeholders = implode( ',', array_fill( 0, count( $product_ids ), '%d' ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$table} WHERE connection_id = %d AND product_id IN ({$placeholders})",
+				array_merge( array( $connection_id ), $product_ids )
+			)
+		);
+	}
+}
+
+if ( ! function_exists( 'sheetsync_clear_all_dirty_products' ) ) {
+	function sheetsync_clear_all_dirty_products( int $connection_id ): void {
+		if ( $connection_id < 1 ) {
+			return;
+		}
+		global $wpdb;
+		$table = SheetSync_Schema::table( 'dirty_products' );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE connection_id = %d", $connection_id ) );
 	}
 }
 
@@ -2077,6 +2407,32 @@ if ( ! function_exists( 'sheetsync_webhook_secret_option_key' ) ) {
 	}
 }
 
+if ( ! function_exists( 'sheetsync_decrypt_webhook_secret_compat' ) ) {
+	/**
+	 * FIX Minor: webhook secrets were the one live bearer credential stored in plaintext
+	 * in wp_options, inconsistent with OAuth client secret/access/refresh tokens, which
+	 * are all consistently SheetSync_Encryptor-encrypted at rest. Decrypts a
+	 * newly-encrypted secret; falls back to the raw stored value for secrets written by
+	 * pre-fix installs (SheetSync_Encryptor::decrypt() can't make sense of a plaintext
+	 * wp_generate_password() string, so it returns '' and we use the stored value
+	 * as-is — safe either way: a genuine ciphertext with a rotated/mismatched key also
+	 * decrypts to '' and falls back to comparing against the still-encrypted bytes, which
+	 * simply won't match any real incoming header, i.e. fails closed).
+	 */
+	function sheetsync_decrypt_webhook_secret_compat( string $stored ): string {
+		if ( '' === $stored ) {
+			return '';
+		}
+		if ( class_exists( 'SheetSync_Encryptor', false ) ) {
+			$decrypted = SheetSync_Encryptor::decrypt( $stored );
+			if ( '' !== $decrypted ) {
+				return $decrypted;
+			}
+		}
+		return $stored;
+	}
+}
+
 if ( ! function_exists( 'sheetsync_ensure_connection_webhook_secret' ) ) {
 	/**
 	 * Ensure every connection has its own webhook secret (generated on first use).
@@ -2087,13 +2443,17 @@ if ( ! function_exists( 'sheetsync_ensure_connection_webhook_secret' ) ) {
 		}
 
 		$key    = sheetsync_webhook_secret_option_key( $connection_id );
-		$secret = (string) get_option( $key, '' );
-		if ( $secret !== '' ) {
-			return $secret;
+		$stored = (string) get_option( $key, '' );
+		if ( $stored !== '' ) {
+			return sheetsync_decrypt_webhook_secret_compat( $stored );
 		}
 
 		$secret = wp_generate_password( 32, false );
-		update_option( $key, $secret, false );
+		update_option(
+			$key,
+			class_exists( 'SheetSync_Encryptor', false ) ? SheetSync_Encryptor::encrypt( $secret ) : $secret,
+			false
+		);
 
 		return $secret;
 	}
@@ -2128,7 +2488,7 @@ if ( ! function_exists( 'sheetsync_resolve_webhook_secret' ) ) {
 			return sheetsync_ensure_connection_webhook_secret( $connection_id );
 		}
 
-		return (string) get_option( 'sheetsync_webhook_secret', '' );
+		return sheetsync_decrypt_webhook_secret_compat( (string) get_option( 'sheetsync_webhook_secret', '' ) );
 	}
 }
 
@@ -2142,11 +2502,11 @@ if ( ! function_exists( 'sheetsync_verify_webhook_secret' ) ) {
 		}
 
 		if ( $connection_id > 0 ) {
-			$per_conn = (string) get_option( sheetsync_webhook_secret_option_key( $connection_id ), '' );
+			$per_conn = sheetsync_decrypt_webhook_secret_compat( (string) get_option( sheetsync_webhook_secret_option_key( $connection_id ), '' ) );
 			return $per_conn !== '' && hash_equals( $per_conn, $header );
 		}
 
-		$global = (string) get_option( 'sheetsync_webhook_secret', '' );
+		$global = sheetsync_decrypt_webhook_secret_compat( (string) get_option( 'sheetsync_webhook_secret', '' ) );
 		return $global !== '' && hash_equals( $global, $header );
 	}
 }
@@ -2159,7 +2519,11 @@ if ( ! function_exists( 'sheetsync_set_connection_webhook_secret' ) ) {
 		if ( $connection_id < 1 || $secret === '' ) {
 			return;
 		}
-		update_option( sheetsync_webhook_secret_option_key( $connection_id ), $secret, false );
+		update_option(
+			sheetsync_webhook_secret_option_key( $connection_id ),
+			class_exists( 'SheetSync_Encryptor', false ) ? SheetSync_Encryptor::encrypt( $secret ) : $secret,
+			false
+		);
 	}
 }
 
@@ -2207,7 +2571,11 @@ if ( ! function_exists( 'sheetsync_rotate_webhook_secret' ) ) {
 		if ( $connection_id > 0 ) {
 			sheetsync_set_connection_webhook_secret( $connection_id, $secret );
 		} else {
-			update_option( 'sheetsync_webhook_secret', $secret, false );
+			update_option(
+				'sheetsync_webhook_secret',
+				class_exists( 'SheetSync_Encryptor', false ) ? SheetSync_Encryptor::encrypt( $secret ) : $secret,
+				false
+			);
 		}
 		return $secret;
 	}
@@ -4458,6 +4826,15 @@ if ( ! function_exists( 'sheetsync_enqueue_failed_push_ops' ) ) {
 	}
 }
 
+if ( ! function_exists( 'sheetsync_enqueue_clear_row_op' ) ) {
+	function sheetsync_enqueue_clear_row_op( int $connection_id, int $sheet_row, string $reason ): int {
+		if ( ! class_exists( 'SheetSync_Failed_Ops_Service', false ) ) {
+			return 0;
+		}
+		return ( new SheetSync_Failed_Ops_Service() )->enqueue_clear_row( $connection_id, $sheet_row, $reason );
+	}
+}
+
 if ( ! function_exists( 'sheetsync_enqueue_failed_pull_read' ) ) {
 	function sheetsync_enqueue_failed_pull_read(
 		int $connection_id,
@@ -4555,6 +4932,20 @@ if ( ! function_exists( 'sheetsync_count_pending_failed_ops' ) ) {
 	}
 }
 
+if ( ! function_exists( 'sheetsync_count_dead_failed_ops' ) ) {
+	/**
+	 * Ops the retry queue has permanently given up on (status = 'failed').
+	 * FIX Major (visibility): these used to sit invisibly until the 90-day purge —
+	 * a permanently failed row write is exactly the thing a merchant needs to see.
+	 */
+	function sheetsync_count_dead_failed_ops( int $connection_id = 0 ): int {
+		if ( ! class_exists( 'SheetSync_Failed_Ops_Repository', false ) ) {
+			return 0;
+		}
+		return ( new SheetSync_Failed_Ops_Repository() )->count_failed( $connection_id );
+	}
+}
+
 if ( ! function_exists( 'sheetsync_api_error_is_retryable' ) ) {
 	/**
 	 * Transient Google/network failures worth retrying in AJAX import batches.
@@ -4564,7 +4955,11 @@ if ( ! function_exists( 'sheetsync_api_error_is_retryable' ) ) {
 			return true;
 		}
 		$message = strtolower( $message );
-		foreach ( array( 'timeout', 'timed out', 'connection', 'curl', '503', '502', '504', 'could not read google sheet' ) as $needle ) {
+		// '500'/'backend error'/'internal error': Google returns transient 5xx
+		// backendError/internalError responses that its docs recommend retrying —
+		// classifying them as non-retryable turned a server hiccup into a permanent
+		// per-row failure.
+		foreach ( array( 'timeout', 'timed out', 'connection', 'curl', '500', '502', '503', '504', 'backend error', 'internal error', 'could not read google sheet' ) as $needle ) {
 			if ( str_contains( $message, $needle ) ) {
 				return true;
 			}
@@ -4936,9 +5331,7 @@ if ( ! function_exists( 'sheetsync_flush_dirty_products_after_sync' ) ) {
 		if ( $connection_id <= 0 ) {
 			return;
 		}
-		$key   = 'sheetsync_dirty_products_' . $connection_id;
-		$dirty = get_transient( $key );
-		if ( ! is_array( $dirty ) || empty( $dirty ) ) {
+		if ( ! function_exists( 'sheetsync_count_dirty_products' ) || sheetsync_count_dirty_products( $connection_id ) < 1 ) {
 			return;
 		}
 		if ( function_exists( 'sheetsync_schedule_deferred_push' ) ) {
@@ -5350,9 +5743,47 @@ if ( ! function_exists( 'sheetsync_reconcile_orphaned_product_maps' ) ) {
 	}
 }
 
+if ( ! function_exists( 'sheetsync_queue_sheet_row_clears_for_product' ) ) {
+	/**
+	 * FIX Major (data-staleness): previously nothing ever told Google Sheets a WC
+	 * product/variation was gone — the sheet row kept showing stale price/stock/status
+	 * forever. Queue a blank-out of every sheet row this product is mapped to (across all
+	 * connections whose direction actually writes to the sheet) via the failed-ops retry
+	 * queue, so it happens asynchronously/resiliently rather than blocking the WP request
+	 * that's deleting/trashing the product with a live Google API call.
+	 */
+	function sheetsync_queue_sheet_row_clears_for_product( int $product_id, string $reason ): void {
+		if ( $product_id < 1
+			|| ! class_exists( 'SheetSync_Product_Map_Repository', false )
+			|| ! function_exists( 'sheetsync_enqueue_clear_row_op' )
+			|| ! function_exists( 'sheetsync_connection_allows_push' )
+		) {
+			return;
+		}
+
+		$maps = ( new SheetSync_Product_Map_Repository() )->find_all_by_product_id( $product_id );
+		foreach ( $maps as $map ) {
+			$connection_id = (int) ( $map->connection_id ?? 0 );
+			$sheet_row     = (int) ( $map->sheet_row ?? 0 );
+			if ( $connection_id < 1 || $sheet_row < 1 ) {
+				continue;
+			}
+			$conn = class_exists( 'SheetSync_Sync_Engine', false )
+				? SheetSync_Sync_Engine::get_connection( $connection_id )
+				: null;
+			if ( ! $conn || ! sheetsync_connection_allows_push( $conn ) ) {
+				continue;
+			}
+			sheetsync_enqueue_clear_row_op( $connection_id, $sheet_row, $reason );
+		}
+	}
+}
+
 if ( ! function_exists( 'sheetsync_handle_product_delete_for_maps' ) ) {
 	/**
-	 * Drop product_map rows when a product or variation is deleted.
+	 * Queue sheet-row cleanup, then drop product_map rows, when a product or variation is
+	 * permanently deleted (fires on "Delete Permanently" / "Empty Trash", not on Trash —
+	 * see sheetsync_handle_product_trash_for_maps() for the trash case).
 	 */
 	function sheetsync_handle_product_delete_for_maps( int $post_id, $post ): void {
 		if ( ! $post instanceof WP_Post ) {
@@ -5365,7 +5796,53 @@ if ( ! function_exists( 'sheetsync_handle_product_delete_for_maps' ) ) {
 			return;
 		}
 
+		if ( function_exists( 'sheetsync_queue_sheet_row_clears_for_product' ) ) {
+			sheetsync_queue_sheet_row_clears_for_product( $post_id, 'Product deleted in WooCommerce.' );
+		}
+
 		( new SheetSync_Product_Map_Repository() )->delete_by_product_id( $post_id );
+	}
+}
+
+if ( ! function_exists( 'sheetsync_handle_product_trash_for_maps' ) ) {
+	/**
+	 * FIX Major (missed trigger): trashing a product goes through wp_trash_post(), which
+	 * updates post_status directly without calling WC_Product::save() — so
+	 * woocommerce_update_product never fires and the sheet was never told the product left
+	 * the store. Queue a row clear but keep the product_map row (unlike permanent delete)
+	 * so untrash can restore data into the same known row instead of appending a new one.
+	 */
+	function sheetsync_handle_product_trash_for_maps( int $post_id ): void {
+		$post = get_post( $post_id );
+		if ( ! $post || ! in_array( $post->post_type, array( 'product', 'product_variation' ), true ) ) {
+			return;
+		}
+		if ( function_exists( 'sheetsync_queue_sheet_row_clears_for_product' ) ) {
+			sheetsync_queue_sheet_row_clears_for_product( $post_id, 'Product moved to trash in WooCommerce.' );
+		}
+	}
+}
+
+if ( ! function_exists( 'sheetsync_handle_product_untrash_for_maps' ) ) {
+	/**
+	 * Restoring a trashed product doesn't fire woocommerce_update_product either, so
+	 * without this it silently stays absent from the sheet. Mark it dirty on every active
+	 * push-capable connection so the next deferred push re-populates its (still-mapped)
+	 * row with current data.
+	 */
+	function sheetsync_handle_product_untrash_for_maps( int $post_id ): void {
+		$post = get_post( $post_id );
+		if ( ! $post || ! in_array( $post->post_type, array( 'product', 'product_variation' ), true ) ) {
+			return;
+		}
+		if ( ! class_exists( 'SheetSync_Sync_Engine', false ) || ! function_exists( 'sheetsync_mark_product_dirty' ) ) {
+			return;
+		}
+		foreach ( SheetSync_Sync_Engine::get_active_connections( 'products' ) as $conn ) {
+			if ( function_exists( 'sheetsync_connection_allows_push' ) && sheetsync_connection_allows_push( $conn ) ) {
+				sheetsync_mark_product_dirty( (int) $conn->id, $post_id );
+			}
+		}
 	}
 }
 
@@ -7326,6 +7803,28 @@ if ( ! function_exists( 'sheetsync_get_setup_health_traffic_lights' ) ) {
 			);
 		}
 
+		$dead_ops = function_exists( 'sheetsync_count_dead_failed_ops' )
+			? sheetsync_count_dead_failed_ops()
+			: 0;
+		if ( $dead_ops > 0 ) {
+			$lights[] = array(
+				'key'       => 'dead_failed_ops',
+				'label'     => sprintf(
+					/* translators: %d: permanently failed API operation count */
+					_n(
+						'%d sheet operation permanently failed after all retries — the affected row is out of date',
+						'%d sheet operations permanently failed after all retries — the affected rows are out of date',
+						$dead_ops,
+						'sheetsync-for-woocommerce'
+					),
+					$dead_ops
+				),
+				'ok'        => false,
+				'fix_url'   => admin_url( 'admin.php?page=sheetsync-logs' ),
+				'fix_label' => __( 'Review Logs & re-sync', 'sheetsync-for-woocommerce' ),
+			);
+		}
+
 		if ( $max_catalog >= $cron_catalog_threshold && ! $external_cron ) {
 			$lights[] = array(
 				'key'       => 'large_catalog_cron',
@@ -7389,6 +7888,9 @@ if ( ! function_exists( 'sheetsync_get_plugin_health' ) ) {
 			'jobs'           => $jobs,
 			'failed_ops'     => array(
 				'pending' => $failed_ops,
+				'failed'  => function_exists( 'sheetsync_count_dead_failed_ops' )
+					? sheetsync_count_dead_failed_ops()
+					: 0,
 			),
 			'flags'          => array(
 				'job_engine'       => sheetsync_use_job_engine(),

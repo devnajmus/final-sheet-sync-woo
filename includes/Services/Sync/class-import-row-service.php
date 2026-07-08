@@ -1761,8 +1761,11 @@ class SheetSync_Import_Row_Service {
 				$product->set_children( $analysis['ids'] );
 				try {
 					SheetSync_Product_Updater::flag_internal_update( true );
-					$product->save();
-					SheetSync_Product_Updater::flag_internal_update( false );
+					try {
+						$product->save();
+					} finally {
+						SheetSync_Product_Updater::flag_internal_update( false );
+					}
 					++$processed;
 				} catch ( Exception $e ) {
 					++$errors;

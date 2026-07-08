@@ -127,6 +127,7 @@ class SheetSync_Job_Runner {
 				$this->jobs->increment_stats( $job_id, $result['processed'], $result['skipped'], $result['errors'] );
 				if ( (int) ( $result['processed'] ?? 0 ) > 0 ) {
 					$this->jobs->reset_attempts( $job_id );
+					$this->clear_quota_stall( $job_id );
 				}
 				if ( ! empty( $result['advance'] ) ) {
 					$this->jobs->advance_cursor_offset(
@@ -222,6 +223,7 @@ class SheetSync_Job_Runner {
 					}
 					if ( (int) ( $result['processed'] ?? 0 ) > 0 ) {
 						$this->jobs->reset_attempts( $job_id );
+						$this->clear_quota_stall( $job_id );
 					}
 					if ( ! empty( $result['done'] ) ) {
 						$done = true;
@@ -264,6 +266,7 @@ class SheetSync_Job_Runner {
 					);
 					if ( (int) ( $result['processed'] ?? 0 ) > 0 ) {
 						$this->jobs->reset_attempts( $job_id );
+						$this->clear_quota_stall( $job_id );
 					}
 					if ( empty( $result['done'] ) ) {
 						sheetsync_schedule_job_action( $job_id, 'sheetsync_run_job', 2 );
@@ -284,6 +287,7 @@ class SheetSync_Job_Runner {
 				$this->jobs->increment_stats( $job_id, $result['processed'], $result['skipped'], $result['errors'] );
 				if ( (int) ( $result['processed'] ?? 0 ) > 0 ) {
 					$this->jobs->reset_attempts( $job_id );
+					$this->clear_quota_stall( $job_id );
 				}
 				if ( empty( $result['done'] ) ) {
 					sheetsync_schedule_job_action( $job_id, 'sheetsync_batch_push', 5 );
@@ -304,11 +308,19 @@ class SheetSync_Job_Runner {
 
 			sheetsync_schedule_job_action( $job_id, 'sheetsync_run_job', 1 );
 		} catch ( SheetSync_Rate_Limit_Exception $e ) {
+			if ( $this->quota_stall_exceeded( $job_id ) ) {
+				$this->fail_job_fatal( $job_id, $conn, $this->quota_stall_message( $e->getMessage() ) );
+				return;
+			}
 			$this->jobs->set_last_error( $job_id, $e->getMessage() );
 			$delay = min( 120, max( 30, (int) apply_filters( 'sheetsync_quota_retry_delay_seconds', 45 ) ) );
 			sheetsync_schedule_job_action( $job_id, 'sheetsync_run_job', $delay );
 		} catch ( Throwable $e ) {
 			if ( function_exists( 'sheetsync_api_error_is_quota' ) && sheetsync_api_error_is_quota( $e->getMessage() ) ) {
+				if ( $this->quota_stall_exceeded( $job_id ) ) {
+					$this->fail_job_fatal( $job_id, $conn, $this->quota_stall_message( $e->getMessage() ) );
+					return;
+				}
 				$this->jobs->set_last_error( $job_id, $e->getMessage() );
 				sheetsync_schedule_job_action(
 					$job_id,
@@ -390,6 +402,45 @@ class SheetSync_Job_Runner {
 				}
 			}
 		}
+	}
+
+	/**
+	 * FIX Major (sync wedged forever): quota/rate-limit errors used to reschedule
+	 * indefinitely without ever incrementing attempts — every retry first re-extended
+	 * the connection lock, so a *permanently* broken Sheets API access (revoked service
+	 * account, disabled API, daily-quota ban) that happens to phrase its error like a
+	 * quota problem kept the connection in status 'running' forever: no failure email,
+	 * no watchdog recovery (the lock never went stale), and no way to start a new sync.
+	 * Track how long the job has gone with zero progress across quota retries and fail
+	 * it terminally once the window (default 30 min, filterable) is exhausted.
+	 * The marker is cleared whenever a batch makes real progress (reset_attempts sites)
+	 * and on finalize, so genuine per-minute throttling never trips this.
+	 */
+	private function quota_stall_exceeded( int $job_id ): bool {
+		$key     = 'sheetsync_quota_stall_' . $job_id;
+		$started = (int) get_transient( $key );
+		if ( $started <= 0 ) {
+			set_transient( $key, time(), 2 * HOUR_IN_SECONDS );
+			return false;
+		}
+		$max = max( 300, (int) apply_filters( 'sheetsync_quota_stall_max_seconds', 1800 ) );
+		if ( ( time() - $started ) <= $max ) {
+			return false;
+		}
+		delete_transient( $key );
+		return true;
+	}
+
+	private function clear_quota_stall( int $job_id ): void {
+		delete_transient( 'sheetsync_quota_stall_' . $job_id );
+	}
+
+	private function quota_stall_message( string $error ): string {
+		return sprintf(
+			/* translators: %s: last Google API error message */
+			__( 'Sync stopped: Google API kept rejecting requests as rate-limited/quota-exceeded for over 30 minutes with no progress (last error: %s). Check the connection\'s Google access (API enabled, service account valid, daily quota) and run Sync again.', 'sheetsync-for-woocommerce' ),
+			$error
+		);
 	}
 
 	private function fail_job_fatal( int $job_id, object $conn, string $message ): void {
@@ -474,6 +525,7 @@ class SheetSync_Job_Runner {
 		$followup_mode   = (string) ( $meta['pull_mode'] ?? 'default' );
 
 		delete_transient( 'sheetsync_pull_mode_' . (int) $conn->id );
+		$this->clear_quota_stall( $job_id );
 		if ( class_exists( 'SheetSync_Import_Row_Service', false ) ) {
 			SheetSync_Import_Row_Service::end_import_run( (int) $conn->id );
 		}

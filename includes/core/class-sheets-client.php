@@ -705,7 +705,26 @@ class SheetSync_Sheets_Client {
                 $this->apply_row_colors( $spreadsheet_id, $sheet_name, $header_row + 1, $data_count, $col_count );
             }
         } catch ( \Exception $e ) {
-            // Non-fatal
+            $this->log_non_fatal( 'restyle existing data rows', $e );
+        }
+    }
+
+    /**
+     * FIX Minor (silent failures): cosmetic/formatting steps deliberately never fail
+     * the sync, but they used to swallow their exceptions with no trace at all — a
+     * merchant reporting "my sheet lost its colors/filters" had nothing to diagnose
+     * with. Record a warning so the Logs page shows what was skipped and why.
+     */
+    private function log_non_fatal( string $step, \Exception $e ): void {
+        if ( class_exists( 'SheetSync_Logger', false ) ) {
+            SheetSync_Logger::log(
+                0,
+                'export',
+                'partial',
+                0,
+                0,
+                sprintf( 'Sheet formatting step skipped (%s): %s', $step, $e->getMessage() )
+            );
         }
     }
 
@@ -771,7 +790,8 @@ class SheetSync_Sheets_Client {
                 }
             }
         } catch ( \Exception $e ) {
-            // Non-fatal — proceed without deleting old bands
+            // Proceed without deleting old bands.
+            $this->log_non_fatal( 'clear existing row-color bands', $e );
         }
 
         // ── 2. Add BandedRange for alternating row colors ─────────────────
@@ -1328,7 +1348,7 @@ class SheetSync_Sheets_Client {
                 break;
             }
         } catch ( \Exception $e ) {
-            // Non-fatal.
+            $this->log_non_fatal( 'read existing basic filter', $e );
         }
 
         // Remove legacy dropdown rules that break native Sort A→Z / Filter by condition.
@@ -1555,7 +1575,8 @@ class SheetSync_Sheets_Client {
         try {
             $this->batch_update_requests( $spreadsheet_id, $requests );
         } catch ( \Exception $e ) {
-            // Non-fatal — banding/filters may still apply.
+            // Banding/filters may still apply.
+            $this->log_non_fatal( 'apply role row highlights', $e );
         }
     }
 
@@ -1589,7 +1610,8 @@ class SheetSync_Sheets_Client {
         try {
             $this->batch_update_requests( $spreadsheet_id, $requests );
         } catch ( \Exception $e ) {
-            // Non-fatal — colors/filters still apply if grouping fails (e.g. duplicate groups).
+            // Colors/filters still apply if grouping fails (e.g. duplicate groups).
+            $this->log_non_fatal( 'apply variable-product row groups', $e );
         }
     }
 

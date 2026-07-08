@@ -524,8 +524,14 @@ class SheetSync_Push_To_Sheet_Service {
 		);
 	}
 
-	private function estimate_appended_row( object $conn ): int {
-		$map_repo = new SheetSync_Product_Map_Repository();
+	/**
+	 * @param SheetSync_Sheets_Client|null $client  When supplied (with $last_col), the
+	 *                                               candidate row(s) are verified against
+	 *                                               the live sheet — see FIX below.
+	 * @param int                          $count   Consecutive rows needed (>1 for a
+	 *                                               batch append of several new products).
+	 */
+	private function estimate_appended_row( object $conn, ?SheetSync_Sheets_Client $client = null, string $last_col = '', int $count = 1 ): int {
 		global $wpdb;
 		$table = SheetSync_Schema::table( 'product_map' );
 		$max   = (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
@@ -534,7 +540,59 @@ class SheetSync_Push_To_Sheet_Service {
 				(int) $conn->id
 			)
 		);
-		return max( (int) $conn->header_row + 1, $max + 1 );
+		$row = max( (int) $conn->header_row + 1, $max + 1 );
+
+		// FIX Major (data-loss): product_map's MAX(sheet_row) is only authoritative for
+		// rows SheetSync itself has written — it says nothing about rows a merchant typed
+		// into manually below that range. Without this check, the next new-product
+		// append silently overwrote whatever was already there. Verify the whole
+		// candidate block is actually empty, jumping past any occupied row found, until
+		// a fully-clear block of the required size is located.
+		if ( $client instanceof SheetSync_Sheets_Client && '' !== $last_col ) {
+			$count    = max( 1, $count );
+			$original = $row;
+			$checked  = 0;
+			while ( $checked < 500 ) {
+				$occupied_at = $this->first_occupied_row_in_block( $client, $conn, $row, $count, $last_col );
+				if ( null === $occupied_at ) {
+					break;
+				}
+				$row = $occupied_at + 1;
+				++$checked;
+			}
+			if ( $row !== $original && class_exists( 'SheetSync_Logger', false ) ) {
+				SheetSync_Logger::log(
+					(int) $conn->id,
+					'export',
+					'partial',
+					0,
+					0,
+					sprintf(
+						'Row %1$d already had manually-entered content — new product(s) appended starting at row %2$d instead.',
+						$original,
+						$row
+					)
+				);
+			}
+		}
+
+		return $row;
+	}
+
+	/**
+	 * @return int|null Row number of the first occupied row in [$start_row, $start_row+$count-1], or null if the whole block is empty.
+	 */
+	private function first_occupied_row_in_block( SheetSync_Sheets_Client $client, object $conn, int $start_row, int $count, string $last_col ): ?int {
+		$end_row = $start_row + $count - 1;
+		$rows    = $client->get_rows( $conn->spreadsheet_id, "{$conn->sheet_name}!A{$start_row}:{$last_col}{$end_row}" );
+		foreach ( $rows as $offset => $row_cells ) {
+			foreach ( (array) $row_cells as $cell ) {
+				if ( '' !== trim( (string) $cell ) ) {
+					return $start_row + (int) $offset;
+				}
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -628,6 +686,25 @@ class SheetSync_Push_To_Sheet_Service {
 			$min_cols,
 			$items
 		);
+	}
+
+	/**
+	 * FIX Major (spreadsheet formula injection, CWE-1236): product rows are written with
+	 * valueInputOption=USER_ENTERED, so a product name/description/custom-meta value
+	 * beginning with = + - @ (plausible via supplier feeds, CSV imports, marketplace
+	 * vendors) executes as a live formula when the merchant opens the sheet. Order
+	 * export already neutralizes cells via sheetsync_sanitize_spreadsheet_cell(); apply
+	 * the same guard to product rows. Sanitization happens at the write boundary only —
+	 * hashes are computed on the raw row, which matches what Sheets returns on read-back
+	 * (the leading apostrophe is an input-mode marker, not part of the stored value).
+	 *
+	 * @param array<int, string> $row
+	 * @return array<int, string>
+	 */
+	private function sanitize_row_for_sheet( array $row ): array {
+		return function_exists( 'sheetsync_sanitize_spreadsheet_cell' )
+			? array_map( 'sheetsync_sanitize_spreadsheet_cell', $row )
+			: $row;
 	}
 
 	private function persist_push_failure( int $connection_id, array $item, string $message, int $job_id = 0 ): void {
@@ -731,7 +808,7 @@ class SheetSync_Push_To_Sheet_Service {
 				$start_row = (int) $chunk[0]['sheet_row'];
 				$end_row   = (int) $chunk[ $count - 1 ]['sheet_row'];
 				$values    = array_map(
-					static fn( array $item ): array => $item['row_data'],
+					fn( array $item ): array => $this->sanitize_row_for_sheet( $item['row_data'] ),
 					$chunk
 				);
 				$range = "{$conn->sheet_name}!A{$start_row}:{$last_col}{$end_row}";
@@ -742,7 +819,7 @@ class SheetSync_Push_To_Sheet_Service {
 					$row          = (int) $item['sheet_row'];
 					$batch_data[] = array(
 						'range'  => "{$conn->sheet_name}!A{$row}:{$last_col}{$row}",
-						'values' => array( $item['row_data'] ),
+						'values' => array( $this->sanitize_row_for_sheet( $item['row_data'] ) ),
 					);
 				}
 				$client->values_batch_update( $conn->spreadsheet_id, $batch_data );
@@ -816,10 +893,10 @@ class SheetSync_Push_To_Sheet_Service {
 		}
 
 		$values    = array_map(
-			static fn( array $item ): array => $item['row_data'],
+			fn( array $item ): array => $this->sanitize_row_for_sheet( $item['row_data'] ),
 			$appends
 		);
-		$start_row = $this->estimate_appended_row( $conn );
+		$start_row = $this->estimate_appended_row( $conn, $client, $last_col, $count );
 
 		try {
 			$client->ensure_sheet_grid_capacity(
@@ -1026,7 +1103,7 @@ class SheetSync_Push_To_Sheet_Service {
 				$client->set_rows(
 					$conn->spreadsheet_id,
 					"{$conn->sheet_name}!A{$row}:{$last_col}{$row}",
-					array( $row_data )
+					array( $this->sanitize_row_for_sheet( $row_data ) )
 				);
 			} else {
 				// set_rows() to a pre-computed row instead of append_rows(): the latter's
@@ -1035,11 +1112,11 @@ class SheetSync_Push_To_Sheet_Service {
 				// product push landed 5 columns off). estimate_appended_row() is based on
 				// this connection's own product_map bookkeeping, which is authoritative
 				// for where SheetSync last wrote.
-				$row = $this->estimate_appended_row( $conn );
+				$row = $this->estimate_appended_row( $conn, $client, $last_col );
 				$client->set_rows(
 					$conn->spreadsheet_id,
 					"{$conn->sheet_name}!A{$row}:{$last_col}{$row}",
-					array( $row_data )
+					array( $this->sanitize_row_for_sheet( $row_data ) )
 				);
 			}
 

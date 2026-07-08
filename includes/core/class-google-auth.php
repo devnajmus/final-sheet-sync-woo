@@ -44,16 +44,46 @@ class SheetSync_Google_Auth {
             }
         }
 
-        // Generate new token
-        $credentials = self::get_credentials();
-        $token_data  = self::request_access_token( $credentials );
+        // FIX Minor: mutex around the actual refresh call — without it, two concurrent
+        // requests that both missed the cache above both hit Google's token endpoint at
+        // the same moment. The loser waits briefly for the winner's freshly-cached token
+        // instead of also making its own redundant request; if nothing shows up in time
+        // it proceeds to refresh itself anyway (never deadlocks).
+        $lock_key = 'sheetsync_token_refresh_lock_sa';
+        $got_lock = function_exists( 'sheetsync_acquire_token_refresh_lock' )
+            && sheetsync_acquire_token_refresh_lock( $lock_key );
 
-        self::$access_token  = $token_data['access_token'];
-        self::$token_expires = time() + (int) $token_data['expires_in'];
+        if ( ! $got_lock ) {
+            for ( $i = 0; $i < 8; $i++ ) {
+                usleep( 250000 );
+                $cached_enc = get_transient( 'sheetsync_access_token' );
+                if ( $cached_enc ) {
+                    $cached = SheetSync_Encryptor::decrypt( (string) $cached_enc );
+                    if ( $cached ) {
+                        self::$access_token  = $cached;
+                        self::$token_expires = (int) get_transient( 'sheetsync_token_expires' );
+                        return self::$access_token;
+                    }
+                }
+            }
+        }
 
-        // Cache it (encrypted)
-        set_transient( 'sheetsync_access_token',   SheetSync_Encryptor::encrypt( self::$access_token ), (int) $token_data['expires_in'] - 60 );
-        set_transient( 'sheetsync_token_expires',  self::$token_expires, (int) $token_data['expires_in'] - 60 );
+        try {
+            // Generate new token
+            $credentials = self::get_credentials();
+            $token_data  = self::request_access_token( $credentials );
+
+            self::$access_token  = $token_data['access_token'];
+            self::$token_expires = time() + (int) $token_data['expires_in'];
+
+            // Cache it (encrypted)
+            set_transient( 'sheetsync_access_token',   SheetSync_Encryptor::encrypt( self::$access_token ), (int) $token_data['expires_in'] - 60 );
+            set_transient( 'sheetsync_token_expires',  self::$token_expires, (int) $token_data['expires_in'] - 60 );
+        } finally {
+            if ( $got_lock && function_exists( 'sheetsync_release_token_refresh_lock' ) ) {
+                sheetsync_release_token_refresh_lock( $lock_key );
+            }
+        }
 
         return self::$access_token;
     }
@@ -444,6 +474,34 @@ class SheetSync_Google_Auth {
                 if ( $allow_sleep ) {
                     $wait = $retry_after > 0 ? min( 90, $retry_after ) : min( 90, 20 * ( 2 ** $attempt ) );
                     self::safe_sleep( $wait );
+                    $already_paused = true;
+                }
+                continue;
+            }
+
+            // FIX Minor: a 401 (expired/invalid/revoked token) previously fell straight
+            // to the generic throw below and the cached token was never invalidated, so
+            // every retry (and every subsequent call for up to the token's full TTL)
+            // failed identically until an admin noticed and manually reconnected. Clear
+            // the cached token and retry once so a merely-stale-but-refreshable token
+            // self-heals instead of requiring manual intervention.
+            if ( 401 === $code && $attempt < $max_retries ) {
+                if ( class_exists( 'SheetSync_Google_OAuth', false ) && SheetSync_Google_OAuth::is_active() ) {
+                    SheetSync_Google_OAuth::reset();
+                } else {
+                    self::reset();
+                }
+                continue;
+            }
+
+            // FIX Major: transient Google 5xx responses (backendError/internalError —
+            // which Google's own docs say to retry with backoff) previously fell
+            // straight to the generic throw below, so a single server hiccup was
+            // treated as a permanent failure and pushed the affected rows down the
+            // bisect-then-persist failure path instead of simply retrying the call.
+            if ( $code >= 500 && $code < 600 && $attempt < $max_retries ) {
+                if ( $allow_sleep ) {
+                    self::safe_sleep( min( 60, 5 * ( 2 ** $attempt ) ) );
                     $already_paused = true;
                 }
                 continue;

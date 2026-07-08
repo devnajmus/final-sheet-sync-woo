@@ -116,15 +116,44 @@ class SheetSync_Conflict_Resolver {
 		}
 
 		// merge (default): apply per-field policies.
-		$merged = self::merge_field_data(
+		// FIX Major (silent data loss): previously returned no 'detail', so
+		// log_row_result() (which only logs on 'error'/'skipped' or a non-empty detail)
+		// never recorded anything for a successful merge — whichever side's edit lost a
+		// given field's policy was overwritten with zero record of what happened, for
+		// the one conflict policy (the default) most likely to actually be in use.
+		$changed_fields = self::summarize_conflicting_fields( $wc_product, $peek_data, $updater, $field_policy );
+		$map_entry      = $map_repo->find_by_external_key( $connection_id, $external_key );
+		$merged         = self::merge_field_data(
 			$wc_product,
 			$peek_data,
 			$field_policy,
 			$updater,
-			$map_repo->find_by_external_key( $connection_id, $external_key )
+			$map_entry
 		);
 
-		return array( 'result' => $updater->update_from_data( $wc_product, $merged, $sheet_row_num ) );
+		$result = $updater->update_from_data( $wc_product, $merged, $sheet_row_num );
+		// FIX Major (misleading merge log): without a genuine sheet-edit timestamp the
+		// 'newest' policy always resolves to the WooCommerce value (see the note in
+		// merge_field_data()), so say that plainly instead of implying a fair
+		// timestamp comparison decided each field.
+		$has_sheet_ts = $map_entry && ! empty( $map_entry->sheet_updated_at );
+		$detail = ! empty( $changed_fields )
+			? sprintf(
+				$has_sheet_ts
+					/* translators: %s: comma-separated list of field labels that differed between WooCommerce and the sheet */
+					? __( 'Sheet and WooCommerce both changed — merged per field policy (fields: %s).', 'sheetsync-for-woocommerce' )
+					/* translators: %s: comma-separated list of field labels that differed between WooCommerce and the sheet */
+					: __( 'Sheet and WooCommerce both changed — merged per field policy; the sheet edit time is unknown, so "newest" kept the WooCommerce value for: %s. Set the conflict policy to "queue" to review these manually.', 'sheetsync-for-woocommerce' ),
+				implode( ', ', $changed_fields )
+			)
+			: null;
+
+		return null === $detail
+			? array( 'result' => $result )
+			: array(
+				'result' => $result,
+				'detail' => $detail,
+			);
 	}
 
 	/**
@@ -143,9 +172,20 @@ class SheetSync_Conflict_Resolver {
 		$merged   = $sheet_data;
 		$default  = (string) ( $field_policies['default'] ?? 'newest' );
 		$wc_gmt   = sheetsync_get_product_modified_gmt( $product );
-		$sheet_at = $map_entry && ! empty( $map_entry->last_pulled_at )
-			? (string) $map_entry->last_pulled_at
-			: ( $map_entry && ! empty( $map_entry->sheet_updated_at ) ? (string) $map_entry->sheet_updated_at : null );
+		// FIX Major (structurally biased "newest"): this code path is only reached when
+		// WooCommerce was modified AFTER max(last_pulled_at, last_pushed_at) — see
+		// is_simultaneous_edit() — so using last_pulled_at as the sheet-side timestamp
+		// mathematically guaranteed wc_gmt > sheet_at on every single call: the
+		// WooCommerce value won every conflicting field, every time, regardless of when
+		// the sheet was actually edited. Google's API exposes no per-cell edit time, so
+		// prefer a genuine observation timestamp (sheet_updated_at) when one exists and
+		// treat last_pulled_at only as the documented WC-favoring tie-break; the merge
+		// log entry (resolve_pull_row) now discloses this instead of implying a fair
+		// timestamp comparison. Merchants who need sheet edits preserved should use the
+		// 'sheet' per-field policy or the 'queue' conflict policy.
+		$sheet_at = $map_entry && ! empty( $map_entry->sheet_updated_at )
+			? (string) $map_entry->sheet_updated_at
+			: ( $map_entry && ! empty( $map_entry->last_pulled_at ) ? (string) $map_entry->last_pulled_at : null );
 
 		foreach ( $sheet_data as $field => $sheet_value ) {
 			if ( in_array( $field, array( 'product_id', 'parent_sku' ), true ) ) {
