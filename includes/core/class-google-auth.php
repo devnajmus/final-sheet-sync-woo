@@ -389,9 +389,17 @@ class SheetSync_Google_Auth {
      */
     private static function api_request_with_retry( string $method, string $url, array|object|null $body = null, bool $allow_sleep = false ): array {
         $max_retries = $allow_sleep ? 5 : ( ( defined( 'DOING_AJAX' ) && DOING_AJAX ) ? 4 : 3 );
+        // FIX Performance: both the is_wp_error and quota/429 branches below already sleep
+        // explicitly (with their own, intentionally different backoff strategies) before
+        // `continue`-ing back here — the generic pause at the top of the loop then fired
+        // again for the same incremented $attempt, roughly doubling every retry delay.
+        $already_paused = false;
 
         for ( $attempt = 0; $attempt <= $max_retries; $attempt++ ) {
-            self::retry_pause_seconds( $attempt, $allow_sleep );
+            if ( ! $already_paused ) {
+                self::retry_pause_seconds( $attempt, $allow_sleep );
+            }
+            $already_paused = false;
 
             $args = array(
                 'method'    => $method,
@@ -418,6 +426,7 @@ class SheetSync_Google_Auth {
                     throw new RuntimeException( esc_html( $response->get_error_message() ) );
                 }
                 self::retry_pause_seconds( $attempt + 1, $allow_sleep );
+                $already_paused = true;
                 continue;
             }
 
@@ -435,6 +444,7 @@ class SheetSync_Google_Auth {
                 if ( $allow_sleep ) {
                     $wait = $retry_after > 0 ? min( 90, $retry_after ) : min( 90, 20 * ( 2 ** $attempt ) );
                     self::safe_sleep( $wait );
+                    $already_paused = true;
                 }
                 continue;
             }

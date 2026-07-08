@@ -1415,19 +1415,39 @@ class SheetSync_Product_Map_Repository {
 			return array();
 		}
 
+		// FIX Performance: try a plain, sargable equality match first — MySQL can at least
+		// use a straightforward comparison here, unlike LOWER(TRIM(post_title)), which can
+		// never use an index and forces evaluating that function against every candidate
+		// row. Only fall back to the normalized (case/whitespace-insensitive) scan below for
+		// the rarer near-miss case where titles differ only by case or surrounding
+		// whitespace — the common case (exact title match) now skips the expensive scan.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT ID, post_title FROM {$wpdb->posts}
 				WHERE post_type IN ('product', 'product_variation')
 				AND post_status != 'trash'
-				AND ( post_title = %s OR LOWER(TRIM(post_title)) = %s )
+				AND post_title = %s
 				ORDER BY ID ASC
 				LIMIT 15",
-				$normalized,
-				$match_key
+				$normalized
 			)
 		);
+
+		if ( empty( $rows ) ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT ID, post_title FROM {$wpdb->posts}
+					WHERE post_type IN ('product', 'product_variation')
+					AND post_status != 'trash'
+					AND LOWER(TRIM(post_title)) = %s
+					ORDER BY ID ASC
+					LIMIT 15",
+					$match_key
+				)
+			);
+		}
 
 		if ( empty( $rows ) ) {
 			return array();

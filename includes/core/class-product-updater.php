@@ -143,17 +143,10 @@ class SheetSync_Product_Updater {
             return 0;
         }
 
-        if ( class_exists( 'SheetSync_Product_Map_Repository', false )
-            && SheetSync_Product_Map_Repository::sku_is_ambiguous_in_catalog( $sku ) ) {
-            if ( ! empty( $data['product_id'] ) ) {
-                $pid = absint( $data['product_id'] );
-                if ( $pid > 0 ) {
-                    return $pid;
-                }
-            }
-            return 0;
-        }
-
+        // FIX Performance: check the batch-warmed cache (populated by one query per whole
+        // batch in warm_sku_lookup_cache(), including ambiguity) before falling back to the
+        // separate per-SKU ambiguity query below — for any SKU already in this batch, that
+        // query was redundant with work warm_sku_lookup_cache() already did.
         if ( isset( $this->sku_lookup_cache[ $sku ] ) ) {
             $cached = (int) $this->sku_lookup_cache[ $sku ];
             $ambiguous = class_exists( 'SheetSync_Product_Resolver', false )
@@ -169,6 +162,17 @@ class SheetSync_Product_Updater {
                 return 0;
             }
             return $cached;
+        }
+
+        if ( class_exists( 'SheetSync_Product_Map_Repository', false )
+            && SheetSync_Product_Map_Repository::sku_is_ambiguous_in_catalog( $sku ) ) {
+            if ( ! empty( $data['product_id'] ) ) {
+                $pid = absint( $data['product_id'] );
+                if ( $pid > 0 ) {
+                    return $pid;
+                }
+            }
+            return 0;
         }
 
         $id = (int) wc_get_product_id_by_sku( $sku );
