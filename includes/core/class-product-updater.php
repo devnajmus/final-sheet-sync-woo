@@ -68,6 +68,50 @@ class SheetSync_Product_Updater {
     }
 
     /**
+     * FIX M-9: final revalidation immediately before save() — see
+     * SheetSync_Stock_Guard::version_changed_since_baseline() for why should_reject_sheet_stock()
+     * alone leaves a window. If WC-side stock changed since prime_stock_guard() captured the
+     * baseline, re-fetch the live product and keep ITS stock fields instead of letting the
+     * (now provably stale) sheet value overwrite a concurrent checkout/admin change.
+     */
+    private function revalidate_stock_guard_before_save( WC_Product $product, int $connection_id ): void {
+        if ( $connection_id <= 0
+            || $this->stock_guard_rejected
+            || ! isset( $this->maps['_stock'] )
+            || ! class_exists( 'SheetSync_Stock_Guard', false ) ) {
+            return;
+        }
+        $product_id = (int) $product->get_id();
+        if ( $product_id <= 0
+            || ! SheetSync_Stock_Guard::version_changed_since_baseline( $product_id, $this->stock_baseline_version ) ) {
+            return;
+        }
+
+        $live = wc_get_product( $product_id );
+        if ( $live instanceof WC_Product ) {
+            $product->set_stock_quantity( $live->get_stock_quantity() );
+            $product->set_stock_status( $live->get_stock_status() );
+        }
+        $this->stock_guard_rejected = true;
+
+        if ( class_exists( 'SheetSync_Logger', false ) ) {
+            SheetSync_Logger::log(
+                $connection_id,
+                'import',
+                'partial',
+                0,
+                1,
+                sprintf(
+                    /* translators: %s: SKU or product id */
+                    __( 'Stale sheet stock reverted at save time (WooCommerce stock changed mid-sync): %s', 'sheetsync-for-woocommerce' ),
+                    $product->get_sku() ?: ( '#' . $product_id )
+                ),
+                0
+            );
+        }
+    }
+
+    /**
      * Capture stock version baseline before applying sheet stock writes.
      */
     public function prime_stock_guard( WC_Product $product, int $connection_id, int $sheet_row, ?object $map = null ): void {
@@ -313,6 +357,8 @@ class SheetSync_Product_Updater {
                 $product->set_name( sanitize_text_field( $fallback_name ) );
             }
 
+            $this->revalidate_stock_guard_before_save( $product, $connection_id );
+
             self::flag_internal_update( true );
             $this->save_product_with_retry( $product );
             self::flag_internal_update( false );
@@ -413,6 +459,8 @@ class SheetSync_Product_Updater {
                 $data['_price_downgraded'] = '1';
             }
 
+            $this->revalidate_stock_guard_before_save( $product, $connection_id );
+
             self::flag_internal_update( true );
             $this->save_product_with_retry( $product );
             self::flag_internal_update( false );
@@ -421,6 +469,7 @@ class SheetSync_Product_Updater {
 
             if ( $connection_id > 0
                 && isset( $this->maps['_stock'] )
+                && ! $this->stock_guard_rejected
                 && class_exists( 'SheetSync_Stock_Guard', false ) ) {
                 SheetSync_Stock_Guard::persist_baseline(
                     $connection_id,

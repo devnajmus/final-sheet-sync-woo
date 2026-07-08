@@ -620,10 +620,11 @@ class SheetSync_Variation_Sync {
 				sanitize_text_field( $data['_sku'] ?? '' )
 			);
 
-			$conn_id         = class_exists( 'SheetSync_Import_Row_Service', false )
+			$conn_id                = class_exists( 'SheetSync_Import_Row_Service', false )
 				? SheetSync_Import_Row_Service::get_current_connection_id()
 				: 0;
-			$stock_rejected  = false;
+			$stock_rejected         = false;
+			$stock_baseline_version = null;
 
 			if ( isset( $data['_regular_price'] ) ) {
 				$regular = function_exists( 'sheetsync_normalize_sheet_price' )
@@ -645,14 +646,14 @@ class SheetSync_Variation_Sync {
 				}
 			}
 			if ( isset( $data['_stock'] ) ) {
-				$baseline = class_exists( 'SheetSync_Stock_Guard', false )
+				$stock_baseline_version = class_exists( 'SheetSync_Stock_Guard', false )
 					? SheetSync_Stock_Guard::baseline_for_product( $variation, $conn_id )
 					: null;
 				if ( class_exists( 'SheetSync_Stock_Guard', false )
 					&& SheetSync_Stock_Guard::should_reject_sheet_stock(
 						$variation,
 						$data['_stock'],
-						$baseline,
+						$stock_baseline_version,
 						$conn_id,
 						$sheet_row
 					) ) {
@@ -696,6 +697,35 @@ class SheetSync_Variation_Sync {
 						$variation->set_sku( $var_sku );
 					}
 				}
+			}
+
+			// FIX M-9: final, non-cached re-check immediately before save() — the initial
+			// should_reject_sheet_stock() check above only compares against the in-memory
+			// $variation object's cached version meta, captured before the SKU/other-field
+			// handling above ran. A WC-side stock mutation (e.g. a concurrent checkout)
+			// landing in that gap wasn't re-validated. See
+			// SheetSync_Stock_Guard::version_changed_since_baseline().
+			if ( $conn_id > 0 && isset( $maps['_stock'] ) && ! $stock_rejected
+				&& class_exists( 'SheetSync_Stock_Guard', false )
+				&& SheetSync_Stock_Guard::version_changed_since_baseline( (int) $variation->get_id(), $stock_baseline_version ) ) {
+				$live_variation = wc_get_product( $variation->get_id() );
+				if ( $live_variation instanceof WC_Product ) {
+					$variation->set_stock_quantity( $live_variation->get_stock_quantity() );
+					$variation->set_stock_status( $live_variation->get_stock_status() );
+				}
+				$stock_rejected = true;
+				SheetSync_Logger::log(
+					$conn_id,
+					'import',
+					'partial',
+					0,
+					1,
+					sprintf(
+						/* translators: %s: SKU or product id */
+						__( 'Stale sheet stock reverted at save time (WooCommerce stock changed mid-sync): %s', 'sheetsync-for-woocommerce' ),
+						$variation->get_sku() ?: ( '#' . $variation->get_id() )
+					)
+				);
 			}
 
 			if ( ! empty( $maps ) ) {

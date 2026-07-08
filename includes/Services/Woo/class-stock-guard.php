@@ -184,6 +184,24 @@ class SheetSync_Stock_Guard {
 	}
 
 	/**
+	 * FIX M-9: final, non-cached re-check immediately before save(). should_reject_sheet_stock()
+	 * only compares against the in-memory $product object's cached version meta, captured once
+	 * at the start of row processing (prime_stock_guard()) — a WC-side stock mutation (e.g. a
+	 * customer checkout) landing between that check and the eventual save() several lines/field-
+	 * applications later is not re-validated and could be silently overwritten by stale sheet
+	 * stock. This reads VERSION_META fresh from the database (bypassing any cached product
+	 * object) immediately before the write, closing the window down to the gap between this
+	 * call and save() itself.
+	 */
+	public static function version_changed_since_baseline( int $product_id, ?int $baseline_version ): bool {
+		if ( $product_id <= 0 ) {
+			return false;
+		}
+		$live = max( 0, (int) get_post_meta( $product_id, self::VERSION_META, true ) );
+		return $live !== max( 0, (int) $baseline_version );
+	}
+
+	/**
 	 * Persist the current stock version baseline after a successful sheet pull/update.
 	 */
 	public static function persist_baseline(
