@@ -96,12 +96,14 @@ class SheetSync_Cron_Manager {
 
     /**
      * Remove the schedule for a connection.
+     *
+     * FIX M-7: clears every scheduled instance for this hook+args, not just the next one.
+     * The old single-instance version left a second stacked recurring event running (syncing
+     * twice per interval) if schedule() was ever called twice in close succession for the
+     * same connection (e.g. rapid double-submit of the connection-edit form).
      */
     public static function unschedule( int $connection_id ): void {
-        $timestamp = wp_next_scheduled( self::HOOK, array( $connection_id ) );
-        if ( $timestamp ) {
-            wp_unschedule_event( $timestamp, self::HOOK, array( $connection_id ) );
-        }
+        wp_clear_scheduled_hook( self::HOOK, array( $connection_id ) );
     }
 
     /**
