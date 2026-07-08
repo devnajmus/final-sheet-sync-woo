@@ -10,6 +10,13 @@ defined( 'ABSPATH' ) || exit;
 
 class SheetSync_Bulk_Order_Export {
 
+    /**
+     * Set by get_filtered_orders() when the fetch deadline was hit before scanning every
+     * page — lets callers surface "results may be incomplete, narrow your filters" instead
+     * of silently returning a partial export with no indication.
+     */
+    private bool $orders_range_truncated = false;
+
     public function __construct() {
         add_action( 'wp_ajax_sheetsync_bulk_order_export_sheets', array( $this, 'ajax_export_to_sheets' ) );
         add_action( 'wp_ajax_sheetsync_bulk_order_export_csv',    array( $this, 'ajax_export_csv' ) );
@@ -75,6 +82,7 @@ class SheetSync_Bulk_Order_Export {
                 'csv'         => $csv,
                 'order_count' => count( $orders ),
                 'filename'    => 'orders-export-' . gmdate( 'Y-m-d' ) . '.csv',
+                'truncated'   => $this->orders_range_truncated,
             ) );
         } catch ( Exception $e ) {
             wp_send_json_error( array( 'message' => esc_html( $e->getMessage() ) ) );
@@ -306,8 +314,25 @@ class SheetSync_Bulk_Order_Export {
         $per_page  = (int) apply_filters( 'sheetsync_boe_orders_per_page', 500 );
         $per_page  = max( 100, min( 1000, $per_page ) );
         $max_page  = (int) apply_filters( 'sheetsync_boe_orders_max_pages', 400 );
+        $this->orders_range_truncated = false;
+
+        // FIX Performance: this loop had no execution-time guard — a wide date range or no
+        // filters on a large store could try to load up to max_page * per_page (400 * 1000
+        // = 400,000) full WC_Order objects into one synchronous admin-ajax request, risking
+        // a PHP max_execution_time fatal that returns nothing to the user at all. Raise the
+        // time limit where possible and stop fetching further pages once a deadline is hit,
+        // returning what was gathered so far (flagged as truncated) instead of failing.
+        if ( function_exists( 'wc_set_time_limit' ) ) {
+            wc_set_time_limit( 120 );
+        }
+        $deadline = time() + max( 10, (int) apply_filters( 'sheetsync_boe_fetch_deadline_seconds', 90 ) );
 
         do {
+            if ( time() >= $deadline ) {
+                $this->orders_range_truncated = true;
+                break;
+            }
+
             $args = array(
                 'status'  => $filters['statuses'],
                 'limit'   => $per_page,
@@ -344,7 +369,11 @@ class SheetSync_Bulk_Order_Export {
             }
 
             ++$page;
-        } while ( $page <= $max_page );
+            if ( $page > $max_page ) {
+                $this->orders_range_truncated = true;
+                break;
+            }
+        } while ( true );
 
         $orders = $all;
 
@@ -599,14 +628,20 @@ class SheetSync_Bulk_Order_Export {
             count( $rows )
         );
 
+        $message = sprintf(
+            /* translators: %d order count */
+            __( '%d orders exported successfully!', 'sheetsync-for-woocommerce' ),
+            count( $orders )
+        );
+        if ( $this->orders_range_truncated ) {
+            $message .= ' ' . __( 'Results may be incomplete — narrow your filters (date range, status) and export again to capture the rest.', 'sheetsync-for-woocommerce' );
+        }
+
         return array(
-            'message'      => sprintf(
-                /* translators: %d order count */
-                __( '%d orders exported successfully!', 'sheetsync-for-woocommerce' ),
-                count( $orders )
-            ),
+            'message'      => $message,
             'order_count'  => count( $orders ),
             'rows_written' => count( $rows ),
+            'truncated'    => $this->orders_range_truncated,
             'sheet_url'    => class_exists( 'SheetSync_Dashboard_Enhancements', false )
                 ? SheetSync_Dashboard_Enhancements::sheets_url( $spreadsheet_id )
                 : 'https://docs.google.com/spreadsheets/d/' . rawurlencode( $spreadsheet_id ) . '/edit',
