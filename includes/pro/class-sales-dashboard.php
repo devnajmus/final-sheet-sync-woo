@@ -1014,6 +1014,12 @@ class SheetSync_Sales_Dashboard {
      *
      * @return array<string, mixed>|null
      */
+    /**
+     * FIX Performance: this used to pull every low/out-of-stock row into PHP just to count
+     * them and grab up to 5 example alerts. With a high configurable threshold, or a
+     * catalog where most SKUs run low, that's the full result set for a 5-row display.
+     * Counts now come from aggregate queries; only the displayed rows are ever fetched.
+     */
     private function query_inventory_snapshot_sql( int $threshold ): ?array {
         global $wpdb;
 
@@ -1023,16 +1029,33 @@ class SheetSync_Sales_Dashboard {
 			WHERE post_type = 'product' AND post_status = 'publish'"
         );
 
+        $stock_join = "FROM {$wpdb->posts} p
+			INNER JOIN {$wpdb->postmeta} ms ON p.ID = ms.post_id AND ms.meta_key = '_manage_stock' AND ms.meta_value = 'yes'
+			INNER JOIN {$wpdb->postmeta} stock ON p.ID = stock.post_id AND stock.meta_key = '_stock'
+			WHERE p.post_status = 'publish'
+			AND p.post_type IN ('product', 'product_variation')";
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $out_stock = (int) $wpdb->get_var(
+            "SELECT COUNT(*) {$stock_join} AND CAST(stock.meta_value AS SIGNED) <= 0"
+        );
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $low_stock = (int) $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT COUNT(*) {$stock_join} AND CAST(stock.meta_value AS SIGNED) > 0 AND CAST(stock.meta_value AS SIGNED) <= %d",
+                $threshold
+            )
+        );
+
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
         $rows = $wpdb->get_results(
             $wpdb->prepare(
                 "SELECT p.ID, p.post_title, CAST(stock.meta_value AS SIGNED) AS qty
-				FROM {$wpdb->posts} p
-				INNER JOIN {$wpdb->postmeta} ms ON p.ID = ms.post_id AND ms.meta_key = '_manage_stock' AND ms.meta_value = 'yes'
-				INNER JOIN {$wpdb->postmeta} stock ON p.ID = stock.post_id AND stock.meta_key = '_stock'
-				WHERE p.post_status = 'publish'
-				AND p.post_type IN ('product', 'product_variation')
-				AND CAST(stock.meta_value AS SIGNED) <= %d",
+				{$stock_join}
+				AND CAST(stock.meta_value AS SIGNED) <= %d
+				ORDER BY CAST(stock.meta_value AS SIGNED) ASC
+				LIMIT 5",
                 $threshold
             ),
             ARRAY_A
@@ -1042,24 +1065,14 @@ class SheetSync_Sales_Dashboard {
             return null;
         }
 
-        $low_stock = 0;
-        $out_stock = 0;
-        $alerts    = array();
-
+        $alerts = array();
         foreach ( $rows as $row ) {
-            $qty  = (int) ( $row['qty'] ?? 0 );
-            $name = (string) ( $row['post_title'] ?? '' );
-            if ( $qty <= 0 ) {
-                ++$out_stock;
-                if ( count( $alerts ) < 5 ) {
-                    $alerts[] = array( 'name' => $name, 'qty' => $qty, 'status' => 'outofstock' );
-                }
-            } else {
-                ++$low_stock;
-                if ( count( $alerts ) < 5 ) {
-                    $alerts[] = array( 'name' => $name, 'qty' => $qty, 'status' => 'low_stock' );
-                }
-            }
+            $qty      = (int) ( $row['qty'] ?? 0 );
+            $alerts[] = array(
+                'name'   => (string) ( $row['post_title'] ?? '' ),
+                'qty'    => $qty,
+                'status' => $qty <= 0 ? 'outofstock' : 'low_stock',
+            );
         }
 
         return array(
@@ -1509,31 +1522,34 @@ class SheetSync_Sales_Dashboard {
         $max_page = (int) apply_filters( 'sheetsync_dashboard_customer_history_max_pages', 80 );
 
         do {
-            $order_ids = wc_get_orders(
+            // FIX Performance: fetching full order objects here (one batched query per
+            // page via WC_Order_Query, correctly HPOS/legacy-aware either way) avoids the
+            // per-ID wc_get_order() re-hydration that 'return' => 'ids' + a follow-up
+            // get_order() call per ID used to require — up to 40,000 individual order loads
+            // on a large store's first (uncached) customer-history lookup.
+            $orders = wc_get_orders(
                 array(
                     'status'       => $this->get_reportable_statuses(),
                     'date_created' => '<' . $before,
                     'limit'        => $per_page,
                     'page'         => $page,
-                    'return'       => 'ids',
                     'orderby'      => 'date',
                     'order'        => 'DESC',
                 )
             );
 
-            if ( empty( $order_ids ) ) {
+            if ( empty( $orders ) ) {
                 break;
             }
 
-            foreach ( $order_ids as $order_id ) {
-                $order = $this->get_order( (int) $order_id );
-                if ( ! $order ) {
+            foreach ( $orders as $order ) {
+                if ( ! $order instanceof WC_Order ) {
                     continue;
                 }
                 $keys[ $this->customer_key( $order ) ] = true;
             }
 
-            if ( count( $order_ids ) < $per_page ) {
+            if ( count( $orders ) < $per_page ) {
                 break;
             }
 
