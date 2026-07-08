@@ -287,21 +287,26 @@ class SheetSync_Import_Row_Service {
 			return $empty;
 		}
 
-		$repo     = new SheetSync_Product_Map_Repository();
-		$offset   = 0;
-		$batch    = (int) apply_filters( 'sheetsync_sheet_row_deletion_batch_size', 200 );
-		$batch    = max( 25, min( 500, $batch ) );
+		$repo      = new SheetSync_Product_Map_Repository();
+		$after_id  = 0;
+		$batch     = (int) apply_filters( 'sheetsync_sheet_row_deletion_batch_size', 200 );
+		$batch     = max( 25, min( 500, $batch ) );
 		$processed = 0;
 		$skipped   = 0;
 		$errors    = 0;
 
 		while ( true ) {
-			$maps = $repo->list_maps_batch( $connection_id, $offset, $batch );
+			// Keyset (id > $after_id) pagination — also correctness-relevant here, not just
+			// performance: this loop deletes rows from the same table it's paginating, and
+			// OFFSET-based pagination would silently skip or reprocess rows as earlier pages
+			// shrink out from under a fixed offset. `id > $after_id` is immune to that.
+			$maps = $repo->list_maps_batch( $connection_id, $after_id, $batch );
 			if ( empty( $maps ) ) {
 				break;
 			}
 
 			foreach ( $maps as $map ) {
+				$after_id     = max( $after_id, (int) ( $map->id ?? 0 ) );
 				$external_key = (string) ( $map->external_key ?? '' );
 				$product_id   = (int) ( $map->product_id ?? 0 );
 				if ( $external_key === '' || isset( $seen[ $external_key ] ) ) {
@@ -325,7 +330,6 @@ class SheetSync_Import_Row_Service {
 			if ( count( $maps ) < $batch ) {
 				break;
 			}
-			$offset += $batch;
 		}
 
 		if ( $processed > 0 || $errors > 0 ) {

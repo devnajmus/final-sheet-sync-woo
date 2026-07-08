@@ -385,23 +385,29 @@ class SheetSync_Product_Map_Repository {
 	/**
 	 * @return object[]
 	 */
-	public function list_conflicts_batch( int $connection_id, int $offset = 0, int $limit = 25 ): array {
+	/**
+	 * FIX Minor-4/Performance: keyset (id > $after_id) pagination instead of OFFSET, which
+	 * degrades linearly on deep pages — MySQL has to scan and discard every skipped row.
+	 * $after_id=0 (the default) behaves identically to the old offset=0 for any caller that
+	 * only ever fetches a single page.
+	 */
+	public function list_conflicts_batch( int $connection_id, int $after_id = 0, int $limit = 25 ): array {
 		global $wpdb;
 
-		$limit  = max( 1, min( 100, $limit ) );
-		$offset = max( 0, $offset );
+		$limit    = max( 1, min( 100, $limit ) );
+		$after_id = max( 0, $after_id );
 
 		if ( $connection_id > 0 ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			return $wpdb->get_results(
 				$wpdb->prepare(
 					"SELECT * FROM {$this->table}
-					WHERE connection_id = %d AND sync_status = 'conflict'
+					WHERE connection_id = %d AND sync_status = 'conflict' AND id > %d
 					ORDER BY id ASC
-					LIMIT %d OFFSET %d",
+					LIMIT %d",
 					$connection_id,
-					$limit,
-					$offset
+					$after_id,
+					$limit
 				)
 			) ?: array();
 		}
@@ -410,11 +416,11 @@ class SheetSync_Product_Map_Repository {
 		return $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT * FROM {$this->table}
-				WHERE sync_status = 'conflict'
+				WHERE sync_status = 'conflict' AND id > %d
 				ORDER BY id ASC
-				LIMIT %d OFFSET %d",
-				$limit,
-				$offset
+				LIMIT %d",
+				$after_id,
+				$limit
 			)
 		) ?: array();
 	}
@@ -506,10 +512,13 @@ class SheetSync_Product_Map_Repository {
 
 		$limit = max( 1, min( 500, $limit ) );
 
+		// FIX M-2: resolve the exact row IDs first so their sheetsync_conflicts children can
+		// be cleaned up too — the JOIN...DELETE below has no visibility into that table, and
+		// conflicts.map_id has no DB-level foreign key / cascade.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		return (int) $wpdb->query(
+		$ids = $wpdb->get_col(
 			$wpdb->prepare(
-				"DELETE pm FROM {$this->table} pm
+				"SELECT pm.id FROM {$this->table} pm
 				LEFT JOIN {$wpdb->posts} p ON p.ID = pm.product_id
 					AND p.post_type IN ('product', 'product_variation')
 				WHERE pm.connection_id = %d AND pm.product_id > 0 AND p.ID IS NULL
@@ -518,6 +527,36 @@ class SheetSync_Product_Map_Repository {
 				$limit
 			)
 		);
+		if ( empty( $ids ) ) {
+			return 0;
+		}
+		$this->delete_conflicts_for_map_ids( $ids );
+
+		$placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+		return (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$this->table} WHERE id IN ({$placeholders})", $ids ) );
+	}
+
+	/**
+	 * FIX M-2: sheetsync_conflicts rows reference product_map via map_id with no DB-level
+	 * foreign key / cascade — every direct product_map delete path must clean up its own
+	 * conflicts rows or they're left dangling forever, pointing at a map_id that no longer
+	 * exists.
+	 *
+	 * @param array<int, int|string> $map_ids
+	 */
+	private function delete_conflicts_for_map_ids( array $map_ids ): void {
+		$map_ids = array_values( array_unique( array_filter( array_map( 'intval', $map_ids ), static fn( $id ) => $id > 0 ) ) );
+		if ( empty( $map_ids ) ) {
+			return;
+		}
+		global $wpdb;
+		$conflicts_table = SheetSync_Schema::table( 'conflicts' );
+		foreach ( array_chunk( $map_ids, 500 ) as $chunk ) {
+			$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%d' ) );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared
+			$wpdb->query( $wpdb->prepare( "DELETE FROM `{$conflicts_table}` WHERE map_id IN ({$placeholders})", $chunk ) );
+		}
 	}
 
 	/**
@@ -563,26 +602,31 @@ class SheetSync_Product_Map_Repository {
 	/**
 	 * @return object[]
 	 */
-	public function list_maps_batch( int $connection_id, int $offset = 0, int $limit = 250 ): array {
+	/**
+	 * FIX Minor-4/Performance: keyset (id > $after_id) pagination instead of OFFSET — see
+	 * {@see list_conflicts_batch()}. Callers that loop should track the highest `id` seen
+	 * in the previous page rather than an incrementing row count.
+	 */
+	public function list_maps_batch( int $connection_id, int $after_id = 0, int $limit = 250 ): array {
 		global $wpdb;
 
 		if ( $connection_id <= 0 ) {
 			return array();
 		}
 
-		$limit  = max( 1, min( 500, $limit ) );
-		$offset = max( 0, $offset );
+		$limit    = max( 1, min( 500, $limit ) );
+		$after_id = max( 0, $after_id );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		return $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT id, product_id, external_key, sheet_row FROM {$this->table}
-				WHERE connection_id = %d AND external_key != ''
+				WHERE connection_id = %d AND external_key != '' AND id > %d
 				ORDER BY id ASC
-				LIMIT %d OFFSET %d",
+				LIMIT %d",
 				$connection_id,
-				$limit,
-				$offset
+				$after_id,
+				$limit
 			)
 		);
 	}
@@ -596,6 +640,19 @@ class SheetSync_Product_Map_Repository {
 		if ( $connection_id <= 0 || $external_key === '' ) {
 			return 0;
 		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT id FROM {$this->table} WHERE connection_id = %d AND external_key = %s",
+				$connection_id,
+				$external_key
+			)
+		);
+		if ( empty( $ids ) ) {
+			return 0;
+		}
+		$this->delete_conflicts_for_map_ids( $ids );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		return (int) $wpdb->query(
@@ -620,6 +677,13 @@ class SheetSync_Product_Map_Repository {
 		}
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$ids = $wpdb->get_col( $wpdb->prepare( "SELECT id FROM {$this->table} WHERE product_id = %d", $product_id ) );
+		if ( empty( $ids ) ) {
+			return 0;
+		}
+		$this->delete_conflicts_for_map_ids( $ids );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		return (int) $wpdb->query(
 			$wpdb->prepare(
 				"DELETE FROM {$this->table} WHERE product_id = %d",
@@ -633,6 +697,10 @@ class SheetSync_Product_Map_Repository {
 	 */
 	public function delete_all_for_connection( int $connection_id ): void {
 		global $wpdb;
+		// FIX M-2: sheetsync_conflicts also carries connection_id directly, so this one
+		// doesn't need a map_id round-trip — clean it up in the same pass.
+		$conflicts_table = SheetSync_Schema::table( 'conflicts' );
+		$wpdb->query( $wpdb->prepare( "DELETE FROM `{$conflicts_table}` WHERE connection_id = %d", $connection_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		$wpdb->delete( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 			$this->table,
 			array( 'connection_id' => $connection_id ),
@@ -651,6 +719,21 @@ class SheetSync_Product_Map_Repository {
 		if ( $connection_id <= 0 || $since_gmt === '' ) {
 			return 0;
 		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT id FROM {$this->table}
+				WHERE connection_id = %d
+				AND ( last_pushed_at IS NULL OR last_pushed_at < %s )",
+				$connection_id,
+				$since_gmt
+			)
+		);
+		if ( empty( $ids ) ) {
+			return 0;
+		}
+		$this->delete_conflicts_for_map_ids( $ids );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		return (int) $wpdb->query(
@@ -682,6 +765,54 @@ class SheetSync_Product_Map_Repository {
 			if ( $existing_pid > 0 && $existing_pid !== $product_id ) {
 				$external_key         = 'pid:' . $product_id;
 				$data['external_key'] = $external_key;
+				$existing              = $this->find_by_external_key( $connection_id, $external_key );
+			}
+		}
+
+		// FIX M-1: the UNIQUE (connection_id, external_key) constraint below only dedupes
+		// when the external_key is unchanged. If a product's identifying key changed since
+		// the last sync (SKU/title edited, or a row now resolves via a different match
+		// strategy), the old row — same product_id, stale external_key — was left behind as
+		// an orphaned duplicate instead of being merged, and find_by_product_id() elsewhere
+		// would then arbitrarily pick one of the duplicates.
+		if ( $product_id > 0 ) {
+			$by_product = $this->find_by_product_id( $connection_id, $product_id );
+			if ( $by_product && (string) $by_product->external_key !== $external_key ) {
+				$stale_key = (string) $by_product->external_key;
+				if ( $existing ) {
+					// The new external_key is already legitimately owned by another row for
+					// this connection — a genuine key collision. Drop the stale by-product_id
+					// row rather than leave this product double-mapped; the row at the new
+					// external_key proceeds through the normal insert/update path below.
+					$wpdb->delete( $this->table, array( 'id' => (int) $by_product->id ), array( '%d' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+					if ( class_exists( 'SheetSync_Logger', false ) ) {
+						SheetSync_Logger::log(
+							$connection_id,
+							'import',
+							'partial',
+							0,
+							0,
+							sprintf(
+								'Product map: dropped stale duplicate mapping ("%1$s") for product #%2$d — "%3$s" already owns this row.',
+								$stale_key,
+								$product_id,
+								$external_key
+							)
+						);
+					}
+				} else {
+					// No row exists at the new key yet — rename the existing row in place
+					// instead of inserting a second one, preserving its sheet_row/hash history.
+					$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+						$this->table,
+						array( 'external_key' => $external_key ),
+						array( 'id' => (int) $by_product->id ),
+						array( '%s' ),
+						array( '%d' )
+					);
+				}
+				unset( $this->external_key_cache[ $connection_id ][ $stale_key ] );
+				unset( $this->product_id_cache[ $connection_id ][ $product_id ] );
 			}
 		}
 
