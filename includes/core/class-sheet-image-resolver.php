@@ -220,11 +220,15 @@ class SheetSync_Sheet_Image_Resolver {
 			|| ( function_exists( 'wp_doing_cron' ) && wp_doing_cron() );
 
 		for ( $try = 0; $try < $max_attempts; ++$try ) {
+			// FIX Security: see sheetsync_force_reject_unsafe_urls() — closes most of the
+			// DNS-rebinding gap between sheetsync_is_safe_remote_url()'s own hostname check
+			// above and the actual connection here.
 			$head = wp_remote_head(
 				$url,
 				array(
-					'timeout'     => 12,
-					'redirection' => 5,
+					'timeout'            => 12,
+					'redirection'        => 5,
+					'reject_unsafe_urls' => true,
 				)
 			);
 			if ( ! is_wp_error( $head ) ) {

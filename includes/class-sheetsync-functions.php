@@ -4679,9 +4679,18 @@ if ( ! function_exists( 'sheetsync_probe_remote_image_url' ) ) {
 			);
 		}
 
+		// FIX Security: sheetsync_is_safe_remote_url() resolves the hostname once and
+		// rejects private/reserved IPs, but wp_remote_head()/wp_remote_get() re-resolve DNS
+		// independently — a narrow DNS-rebinding gap where an attacker who controls DNS for
+		// the image-URL domain could pass this check on a public IP and have the actual
+		// request land on a private address. 'reject_unsafe_urls' activates WordPress core's
+		// own SSRF guard (WP_Http::block_request()) at the moment of the real connection,
+		// closing the window down to core's own request-time check instead of our
+		// long-since-separate pre-check.
 		$args = array(
-			'timeout'     => 15,
-			'redirection' => 5,
+			'timeout'            => 15,
+			'redirection'        => 5,
+			'reject_unsafe_urls' => true,
 		);
 
 		$head = wp_remote_head( $url, $args );
@@ -5001,6 +5010,32 @@ if ( ! function_exists( 'sheetsync_guess_sideload_filename' ) ) {
 	}
 }
 
+if ( ! function_exists( 'sheetsync_force_reject_unsafe_urls' ) ) {
+	/**
+	 * FIX Security: WP core's media_sideload_image()/download_url() don't accept a
+	 * 'reject_unsafe_urls' arg directly — inject it via the http_request_args filter for the
+	 * duration of the callback. sheetsync_is_safe_remote_url() resolves the hostname once
+	 * and rejects private/reserved IPs, but the actual download re-resolves DNS
+	 * independently; this activates WordPress core's own SSRF guard at the moment of the
+	 * real connection, closing most of that DNS-rebinding gap.
+	 *
+	 * @param callable $callback
+	 * @return mixed
+	 */
+	function sheetsync_force_reject_unsafe_urls( callable $callback ) {
+		$filter = static function ( array $args ) {
+			$args['reject_unsafe_urls'] = true;
+			return $args;
+		};
+		add_filter( 'http_request_args', $filter, 999 );
+		try {
+			return $callback();
+		} finally {
+			remove_filter( 'http_request_args', $filter, 999 );
+		}
+	}
+}
+
 if ( ! function_exists( 'sheetsync_sideload_image_from_url' ) ) {
 	/**
 	 * Sideload a remote image; fallback for URLs without file extensions (picsum.photos, etc.).
@@ -5027,7 +5062,9 @@ if ( ! function_exists( 'sheetsync_sideload_image_from_url' ) ) {
 		$last_error   = null;
 
 		for ( $try = 0; $try < $max_attempts; ++$try ) {
-			$attachment_id = media_sideload_image( $url, $parent_post_id, null, 'id' );
+			$attachment_id = sheetsync_force_reject_unsafe_urls(
+				static fn() => media_sideload_image( $url, $parent_post_id, null, 'id' )
+			);
 			if ( ! is_wp_error( $attachment_id ) ) {
 				return (int) $attachment_id;
 			}
@@ -5042,7 +5079,7 @@ if ( ! function_exists( 'sheetsync_sideload_image_from_url' ) ) {
 				return $attachment_id;
 			}
 
-			$tmp = download_url( $url, 20 );
+			$tmp = sheetsync_force_reject_unsafe_urls( static fn() => download_url( $url, 20 ) );
 			if ( is_wp_error( $tmp ) ) {
 				$last_error = $tmp;
 				if ( $try < $max_attempts - 1 && $allow_sleep ) {
