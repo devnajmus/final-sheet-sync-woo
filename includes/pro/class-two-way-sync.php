@@ -50,13 +50,12 @@ class SheetSync_Two_Way_Sync {
                 continue;
             }
 
-            if ( function_exists( 'sheetsync_is_sync_locked' ) && sheetsync_is_sync_locked( (int) $conn->id ) ) {
-                if ( function_exists( 'sheetsync_mark_product_dirty' ) ) {
-                    sheetsync_mark_product_dirty( (int) $conn->id, $product->get_id() );
-                }
-                continue;
-            }
-
+            // FIX Code-smell: this used to have a separate "sync locked" branch that
+            // marked the product dirty and continued — identical to the unconditional
+            // path right after it, since deferring to the dirty-flag queue (rather than
+            // pushing inline) is correct whether or not a sync happens to be locked right
+            // now. A vestige of a refactor that made deferral unconditional; consolidated
+            // into the one path that actually differs in behavior.
             if ( function_exists( 'sheetsync_mark_product_dirty' ) ) {
                 sheetsync_mark_product_dirty( (int) $conn->id, $product->get_id() );
                 continue;
