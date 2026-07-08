@@ -2690,7 +2690,11 @@ class SheetSync_Sales_Dashboard {
         }
 
         // SALES FORECAST
-        $forecast = $data['forecast'];
+        // FIX Minor: guard the parent key first, matching every other optional section in
+        // this method — 'forecast' is only populated when SheetSync_Dashboard_Phase3 is
+        // loaded (enrich_sales_response()), so a direct access raised a PHP warning whenever
+        // Phase3 wasn't active.
+        $forecast = $data['forecast'] ?? array();
         if ( ! empty( $forecast['labels'] ) ) {
             $map['forecast_header'] = count( $rows );
             $rows[] = array( '🔮 SALES FORECAST (Next 7 Days)', '', '', '', '', '', '', '' );

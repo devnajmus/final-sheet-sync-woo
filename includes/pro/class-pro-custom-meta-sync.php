@@ -73,8 +73,13 @@ class SheetSync_Pro_Custom_Meta_Sync {
 			return false;
 		}
 
+		// FIX Minor: wp_slash() was the only use of that function anywhere in the plugin —
+		// WC_Data::update_meta_data() (like WP's own update_post_meta()/add_metadata()) does
+		// not run wp_unslash() on the value the way wp_insert_post() does for post fields, so
+		// pre-slashing here inserted a literal backslash into any value containing a quote
+		// character (e.g. a sheet cell "O'Brien's Widget" was stored as "O\'Brien\'s Widget").
 		$stored = $this->normalize_meta_value( $value );
-		$product->update_meta_data( $meta_key, wp_slash( $stored ) );
+		$product->update_meta_data( $meta_key, $stored );
 		return true;
 	}
 

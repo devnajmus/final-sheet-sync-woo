@@ -748,10 +748,13 @@ class SheetSync_Product_Updater {
                 $raw_price = trim( $value );
                 if ( $raw_price === '' ) {
                     if ( $clear_if_empty ) {
+                        // FIX Minor: a sale price with no regular price is a meaningless/
+                        // invalid WooCommerce state. Clearing only _regular_price used to
+                        // leave _price at its old value whenever a sale price was still set,
+                        // so the product ended up "on sale" against a nonexistent base price.
                         $product->set_regular_price( '' );
-                        if ( '' === $product->get_sale_price() ) {
-                            $product->set_price( '' );
-                        }
+                        $product->set_sale_price( '' );
+                        $product->set_price( '' );
                     }
                     break;
                 }

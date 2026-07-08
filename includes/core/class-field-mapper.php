@@ -575,6 +575,17 @@ class SheetSync_Field_Mapper {
         $n = 0;
         foreach ( str_split( $col ) as $c ) {
             if ( $c < 'A' || $c > 'Z' ) {
+                // FIX Minor: a garbage (non-empty, non-alphabetic) column string used to
+                // silently fall through to column A with no signal. The UI already guards
+                // against saving an invalid column, so this only fires for a bad value from
+                // a third-party filter on sheetsync_field_maps — the numeric fallback (0) is
+                // left unchanged since many callers use this value in column-count
+                // arithmetic, but it's now logged instead of silent.
+                if ( class_exists( 'SheetSync_Logger', false ) ) {
+                    SheetSync_Logger::error(
+                        sprintf( 'SheetSync: invalid sheet column "%s" — treated as column A.', $col )
+                    );
+                }
                 return 0;
             }
             $n = $n * 26 + ( ord( $c ) - ord( 'A' ) + 1 );

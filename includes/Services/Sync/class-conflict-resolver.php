@@ -13,9 +13,17 @@ class SheetSync_Conflict_Resolver {
 
 	/**
 	 * Whether sheet and WooCommerce both changed since the last successful sync.
+	 *
+	 * FIX Code-smell: $mode is intentionally unread — conflict detection compares the
+	 * sheet's row hash and WC's modified-since-last-sync state, both of which are true
+	 * regardless of whether the calling sync pass is a full or incremental scan, so this
+	 * deliberately does not vary by $mode. Kept in the signature (rather than removed) to
+	 * avoid a public static method signature break for the two existing call sites.
+	 *
+	 * @param string $mode Unused — see note above.
 	 */
 	public static function is_simultaneous_edit(
-		string $mode,
+		string $mode, // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter
 		object $conn,
 		string $external_key,
 		string $row_hash,

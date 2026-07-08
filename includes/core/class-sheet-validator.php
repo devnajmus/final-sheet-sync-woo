@@ -69,6 +69,9 @@ class SheetSync_Sheet_Validator {
 			);
 		}
 
+		// FIX Minor: initialize before the loop — PHP 8 raises an "undefined variable"
+		// warning on the first auto-vivifying array-append below otherwise.
+		$variable_map_warnings = array();
 		foreach ( array(
 			'parent_sku'    => __( 'Parent SKU', 'sheetsync-for-woocommerce' ),
 			'_product_type' => __( 'Product Type', 'sheetsync-for-woocommerce' ),
