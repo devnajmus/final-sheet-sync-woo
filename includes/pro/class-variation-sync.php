@@ -737,7 +737,10 @@ class SheetSync_Variation_Sync {
 			}
 
 			if ( $conn_id > 0 && $sheet_row > 0 && class_exists( 'SheetSync_Import_Row_Service', false ) ) {
-				SheetSync_Import_Row_Service::persist_import_row_map( $conn_id, $maps, $raw_row, $data, $sheet_row );
+				// Pass the variation directly — it very often has no SKU/title of its own to
+				// re-resolve from, and an unresolved product_id=0 map row is silently ignored
+				// by sheet-row-deletion reconciliation (see FIX C-1 in persist_import_row_map()).
+				SheetSync_Import_Row_Service::persist_import_row_map( $conn_id, $maps, $raw_row, $data, $sheet_row, $variation );
 			}
 
 			return 'updated';
@@ -1031,11 +1034,107 @@ class SheetSync_Variation_Sync {
 	}
 
 	/**
+	 * FIX C-1: remove a variation attribute option from the parent's option list once no
+	 * remaining live variation uses it — called after a variation is trashed/deleted by
+	 * sheet-row-deletion reconciliation. Without this, a discontinued size/color option
+	 * stays in the parent's dropdown forever even though nothing backs it anymore.
+	 *
+	 * @param array<string, string> $removed_variation_attrs The removed variation's own
+	 *        get_attributes() shape (attr key => slug; empty slug means "Any").
+	 */
+	public static function prune_stale_parent_attribute_options( int $parent_id, array $removed_variation_attrs ): void {
+		if ( $parent_id < 1 || empty( $removed_variation_attrs ) ) {
+			return;
+		}
+		$parent = wc_get_product( $parent_id );
+		if ( ! $parent instanceof WC_Product_Variable ) {
+			return;
+		}
+
+		// Build the set of option slugs still actually required by a remaining live variation.
+		// A variation with an empty ("Any") value for an attribute doesn't require any specific
+		// option, so it never blocks pruning.
+		$still_used = array();
+		foreach ( $parent->get_children() as $child_id ) {
+			$child = wc_get_product( $child_id );
+			if ( ! $child instanceof WC_Product_Variation ) {
+				continue;
+			}
+			foreach ( $child->get_attributes() as $key => $slug ) {
+				$key = (string) $key;
+				$val = sanitize_title( (string) $slug );
+				if ( $val === '' ) {
+					continue;
+				}
+				$still_used[ $key ][ $val ] = true;
+			}
+		}
+
+		$existing = $parent->get_attributes();
+		$changed  = false;
+
+		foreach ( $removed_variation_attrs as $attr_key => $removed_slug ) {
+			$attr_key     = (string) $attr_key;
+			$removed_slug = sanitize_title( (string) $removed_slug );
+			if ( $attr_key === '' || $removed_slug === '' || ! isset( $existing[ $attr_key ] ) ) {
+				continue;
+			}
+			if ( isset( $still_used[ $attr_key ][ $removed_slug ] ) ) {
+				continue;
+			}
+			$attribute = $existing[ $attr_key ];
+			if ( ! $attribute instanceof WC_Product_Attribute ) {
+				continue;
+			}
+			$opts = $attribute->get_options();
+			if ( ! is_array( $opts ) || ! in_array( $removed_slug, $opts, true ) ) {
+				continue;
+			}
+			$new_opts = array_values( array_diff( $opts, array( $removed_slug ) ) );
+			if ( count( $new_opts ) === count( $opts ) ) {
+				continue;
+			}
+			$attribute->set_options( $new_opts );
+			$existing[ $attr_key ] = $attribute;
+			$changed               = true;
+		}
+
+		if ( ! $changed ) {
+			return;
+		}
+
+		try {
+			SheetSync_Product_Updater::flag_internal_update( true );
+			$parent->set_attributes( $existing );
+			$parent->save();
+			self::sync_parent_price_range( $parent );
+		} finally {
+			SheetSync_Product_Updater::flag_internal_update( false );
+		}
+	}
+
+	/**
 	 * @param array<string, string> $attrs variation get_attributes shape.
 	 */
 	private function find_or_create_variation( WC_Product_Variable $parent, array $attrs, string $preferred_sku = '' ): WC_Product_Variation {
 		$target_key = $this->attr_set_cache_key( $this->normalize_attr_set( $attrs ) );
 		$parent_id  = (int) $parent->get_id();
+
+		// FIX M-6: consult the per-parent cache before rescanning every sibling variation.
+		// This was previously write-only — populated after every lookup but never read —
+		// so a full resync of an N-variation product cost O(N^2) individual wc_get_product()
+		// calls. A cache hit is safe to trust within a single sync run: this class flags
+		// every write via SheetSync_Product_Updater::flag_internal_update() and always saves
+		// synchronously, so no other variation can change attributes out from under us between
+		// rows of the same batch.
+		$cached = self::$variation_index_cache[ $parent_id ][ $target_key ] ?? null;
+		if ( $cached instanceof WC_Product_Variation && (int) $cached->get_id() > 0 ) {
+			$fresh = wc_get_product( $cached->get_id() );
+			if ( $fresh instanceof WC_Product_Variation && (int) $fresh->get_parent_id() === $parent_id ) {
+				return $fresh;
+			}
+			unset( self::$variation_index_cache[ $parent_id ][ $target_key ] );
+		}
 
 		$existing = $this->resolve_variation_for_attr_key( $parent, $target_key, $preferred_sku );
 		if ( $existing ) {

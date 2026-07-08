@@ -389,6 +389,16 @@ class SheetSync_Import_Row_Service {
 			return 'skipped';
 		}
 
+		// FIX C-1: capture the variation's own attribute set (and parent) before it's
+		// trashed/deleted so a now-unused option can be pruned from the parent afterward —
+		// otherwise a discontinued size/color keeps being offered on a stale variation.
+		$variation_parent_id = 0;
+		$variation_attrs     = array();
+		if ( $product instanceof WC_Product_Variation ) {
+			$variation_parent_id = (int) $product->get_parent_id();
+			$variation_attrs     = $product->get_attributes();
+		}
+
 		try {
 			switch ( $policy ) {
 				case 'draft':
@@ -402,10 +412,16 @@ class SheetSync_Import_Row_Service {
 					if ( 'trash' !== $product->get_status() ) {
 						wp_trash_post( $product_id );
 					}
+					if ( $variation_parent_id > 0 && class_exists( 'SheetSync_Variation_Sync', false ) ) {
+						SheetSync_Variation_Sync::prune_stale_parent_attribute_options( $variation_parent_id, $variation_attrs );
+					}
 					return 'trashed';
 
 				case 'delete':
 					$deleted = wp_delete_post( $product_id, true );
+					if ( $deleted && $variation_parent_id > 0 && class_exists( 'SheetSync_Variation_Sync', false ) ) {
+						SheetSync_Variation_Sync::prune_stale_parent_attribute_options( $variation_parent_id, $variation_attrs );
+					}
 					return $deleted ? 'deleted' : 'error';
 
 				default:
@@ -1422,7 +1438,8 @@ class SheetSync_Import_Row_Service {
 		array $maps,
 		array $row,
 		array $peek_data,
-		int $sheet_row
+		int $sheet_row,
+		?WC_Product $resolved_product = null
 	): void {
 		if ( $connection_id <= 0 || $sheet_row <= 0 || ! class_exists( 'SheetSync_Product_Map_Repository', false ) ) {
 			return;
@@ -1437,9 +1454,19 @@ class SheetSync_Import_Row_Service {
 			return;
 		}
 
-		$row_hash  = $hasher ? $hasher->sheet_hash( $row, $maps, $peek_data ) : md5( implode( '|', $row ) );
-		$pid       = SheetSync_Product_Map_Repository::resolve_import_product_id( $peek_data, null, $connection_id );
-		$product   = $pid > 0 ? wc_get_product( $pid ) : null;
+		$row_hash = $hasher ? $hasher->sheet_hash( $row, $maps, $peek_data ) : md5( implode( '|', $row ) );
+
+		// FIX C-1: when the caller already knows the product (e.g. a just-saved variation,
+		// which frequently has no resolvable SKU/title of its own), use it directly instead
+		// of re-resolving — otherwise the map row is stored with product_id = 0 and sheet-row
+		// deletion reconciliation silently skips it (product_id < 1 short-circuits to "skipped"),
+		// which is why deleted variation rows never got cleaned up.
+		if ( $resolved_product instanceof WC_Product && $resolved_product->get_id() > 0 ) {
+			$product = $resolved_product;
+		} else {
+			$pid     = SheetSync_Product_Map_Repository::resolve_import_product_id( $peek_data, null, $connection_id );
+			$product = $pid > 0 ? wc_get_product( $pid ) : null;
+		}
 
 		self::store_row_hash(
 			$connection_id,
