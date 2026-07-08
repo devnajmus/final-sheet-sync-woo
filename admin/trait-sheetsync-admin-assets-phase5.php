@@ -597,11 +597,14 @@ trait SheetSync_Admin_Assets_Phase5 {
 
         $this->enqueue_slim_admin_core_script();
 
+        // FIX Best-Practice: 'null' left this stylesheet with no cache-busting version
+        // string. Uses the plugin's own version so browsers/caches correctly treat it as a
+        // new resource on plugin updates rather than serving a stale cached copy indefinitely.
         wp_enqueue_style(
                 'sheetsync-wa-fonts',
                 'https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:wght@400;500;600&display=swap',
                 array(),
-                null
+                defined( 'SHEETSYNC_VERSION' ) ? SHEETSYNC_VERSION : false
             );
 
             wp_enqueue_style(
