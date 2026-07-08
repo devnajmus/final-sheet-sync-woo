@@ -176,6 +176,7 @@ class SheetSync_Inventory_Dashboard {
                 break;
             }
 
+            $this->prime_category_term_cache( $products );
             foreach ( $products as $product ) {
                 $result[] = $this->build_inventory_row( $product, $low_stock_threshold );
             }
@@ -192,6 +193,37 @@ class SheetSync_Inventory_Dashboard {
         } while ( true );
 
         return $result;
+    }
+
+    /**
+     * FIX Performance: wp_get_post_terms() in build_inventory_row() was called once per
+     * product across three separate methods (this one, export_to_sheets_streaming(), and
+     * scan_inventory_catalog()) with no batch priming — at the plugin's own default page
+     * cap (500 x 200 = 100,000 products), that's 100,000 individual term lookups instead of
+     * one batched, cache-primed pass. update_object_term_cache() also covers the parent IDs
+     * a variation without its own categories falls back to.
+     *
+     * @param array<int, WC_Product> $products
+     */
+    private function prime_category_term_cache( array $products ): void {
+        $ids = array();
+        foreach ( $products as $product ) {
+            if ( ! $product instanceof WC_Product ) {
+                continue;
+            }
+            $ids[] = $product->get_id();
+            if ( $product->is_type( 'variation' ) ) {
+                $parent_id = $product->get_parent_id();
+                if ( $parent_id ) {
+                    $ids[] = $parent_id;
+                }
+            }
+        }
+        $ids = array_values( array_unique( array_filter( $ids ) ) );
+        if ( empty( $ids ) ) {
+            return;
+        }
+        update_object_term_cache( $ids, array( 'product', 'product_variation' ) );
     }
 
     /**
@@ -351,13 +383,28 @@ class SheetSync_Inventory_Dashboard {
 
     // ─── Google Sheets Export ─────────────────────────────────────────────────
 
+    /**
+     * FIX Performance: this used to compare the *configured maximum capacity*
+     * (products_per_page * max_pages) against the threshold, which under the plugin's own
+     * defaults (500 * 200 = 100,000 >= 50,000) was always true regardless of the store's
+     * real catalog size — making the non-streaming export path effectively unreachable.
+     * Compare against the actual published product count instead.
+     */
     private function should_stream_inventory_export(): bool {
         $threshold = function_exists( 'sheetsync_inventory_streaming_export_threshold' )
             ? sheetsync_inventory_streaming_export_threshold()
             : 50000;
-        $cap = sheetsync_dashboard_products_per_page() * sheetsync_dashboard_products_max_pages();
 
-        return $cap >= $threshold;
+        // Count published rows across both post types the export actually scans (simple
+        // products + variations), matching the wc_get_products() filters used elsewhere in
+        // this class — "50k+ SKUs" includes variation rows, not just parent products.
+        $actual = 0;
+        foreach ( array( 'product', 'product_variation' ) as $post_type ) {
+            $counts  = wp_count_posts( $post_type );
+            $actual += is_object( $counts ) ? (int) ( $counts->publish ?? 0 ) : 0;
+        }
+
+        return $actual >= $threshold;
     }
 
     /**
@@ -438,6 +485,7 @@ class SheetSync_Inventory_Dashboard {
                 break;
             }
 
+            $this->prime_category_term_cache( $products );
             foreach ( $products as $product ) {
                 $row = $this->build_inventory_row( $product, $low_stock_threshold );
                 $status_label = match ( $row['status'] ) {
@@ -599,6 +647,7 @@ class SheetSync_Inventory_Dashboard {
                 break;
             }
 
+            $this->prime_category_term_cache( $products );
             foreach ( $products as $product ) {
                 $row = $this->build_inventory_row( $product, $low_stock_threshold );
                 ++$summary['total_products'];
