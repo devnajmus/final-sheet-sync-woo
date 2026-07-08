@@ -204,8 +204,32 @@ class SheetSync_Pro_Remote_Stock_REST {
 		return hash_equals( hash_hmac( 'sha256', $raw, $secret ), $sig );
 	}
 
+	/**
+	 * FIX Security/Minor: plain REMOTE_ADDR means every request behind a shared reverse
+	 * proxy buckets together under the proxy's own IP, letting one caller's traffic exhaust
+	 * the limit for every other caller sharing that proxy. Opt-in only via filter — trusting
+	 * a client-supplied header by default would let an attacker forge X-Forwarded-For to
+	 * reset their own bucket, which is worse than the problem being solved. HMAC signature
+	 * verification remains the real auth boundary either way; this only affects rate-limit
+	 * bucketing.
+	 */
+	private static function resolve_client_ip(): string {
+		$remote_addr = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0' ) );
+
+		if ( ! apply_filters( 'sheetsync_remote_stock_trust_proxy_header', false ) ) {
+			return $remote_addr;
+		}
+
+		$forwarded = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ?? '' ) );
+		if ( '' === $forwarded ) {
+			return $remote_addr;
+		}
+		$first = trim( explode( ',', $forwarded )[0] );
+		return filter_var( $first, FILTER_VALIDATE_IP ) ? $first : $remote_addr;
+	}
+
 	private static function check_rate_limit(): bool {
-		$ip  = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0' ) );
+		$ip  = self::resolve_client_ip();
 		$key = 'sheetsync_rs_rl_' . md5( $ip );
 		$data = get_transient( $key );
 		if ( false === $data ) {
