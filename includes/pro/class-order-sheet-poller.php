@@ -44,6 +44,17 @@ class SheetSync_Order_Sheet_Poller {
 			return;
 		}
 
+		// FIX Security: this is a plain page-view GET, not a form submission — there's no
+		// nonce to check without requiring one on every link that navigates here. The
+		// capability check and 45s throttle already bound the impact to "one extra
+		// background poll run," but add a same-site referer check as the standard mitigation
+		// for a GET-triggered action like this. Direct navigation (bookmark, typed URL) sends
+		// no referer and is left unaffected; only a cross-site referer is rejected.
+		$referer = wp_get_referer();
+		if ( $referer && wp_parse_url( $referer, PHP_URL_HOST ) !== wp_parse_url( home_url(), PHP_URL_HOST ) ) {
+			return;
+		}
+
 		$action = sanitize_text_field( wp_unslash( $_GET['sheetsync_action'] ?? '' ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		if ( 'edit' !== $action ) {
 			return;

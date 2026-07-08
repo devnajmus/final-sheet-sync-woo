@@ -338,6 +338,18 @@ class SheetSync_REST_API {
                 return new WP_REST_Response( array( 'result' => 'skipped', 'reason' => __( 'Invalid order ID or status.', 'sheetsync-for-woocommerce' ) ), 200 );
             }
 
+            // FIX Security: the product branch below already dedupes retried/replayed
+            // deliveries; the order branch didn't. The generated Apps Script client retries
+            // failed deliveries up to 3 times with the *same* payload, so without this an
+            // exact-repeat delivery could re-run update_status()/sync_order_rows_for_status
+            // redundantly. Keyed by (order_id, status) so a genuinely new status change for
+            // the same order is never blocked — only an identical repeat within the dedup
+            // window is.
+            if ( function_exists( 'sheetsync_webhook_is_duplicate' )
+                && sheetsync_webhook_is_duplicate( $connection_id, 'order:' . $order_id . ':' . $status ) ) {
+                return new WP_REST_Response( array( 'result' => 'deduped' ), 200 );
+            }
+
             $order = wc_get_order( $order_id );
             if ( ! $order ) {
                 return new WP_REST_Response( array( 'result' => 'skipped', 'reason' => __( 'Order not found.', 'sheetsync-for-woocommerce' ) ), 200 );
