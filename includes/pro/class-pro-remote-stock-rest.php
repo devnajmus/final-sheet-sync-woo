@@ -14,6 +14,9 @@ defined( 'ABSPATH' ) || exit;
  */
 class SheetSync_Pro_Remote_Stock_REST {
 
+	/** Sentinel returned by apply_stock_delta_atomically() when the lock couldn't be acquired. Real stock quantities are always >= 0. */
+	private const LOCK_BUSY = -1;
+
 	public static function init(): void {
 		add_action( 'rest_api_init', array( __CLASS__, 'register_routes' ), 20 );
 	}
@@ -63,39 +66,106 @@ class SheetSync_Pro_Remote_Stock_REST {
 		}
 
 		$sku = sanitize_text_field( (string) $data['sku'] );
-		if ( ! isset( $data['quantity'] ) || ! is_numeric( $data['quantity'] ) ) {
-			return new WP_REST_Response( array( 'error' => __( 'Missing quantity.', 'sheetsync-for-woocommerce' ) ), 400 );
-		}
 
-		$qty = (int) $data['quantity'];
+		// FIX C-2: the sender now broadcasts a relative delta rather than an absolute
+		// quantity — applying "set to N" from two peers' independently-stale views of a
+		// shared pool is a last-write-wins race that can silently oversell. A delta is
+		// commutative: applying "-1" from two concurrent sales always nets -2 relative to
+		// whatever this site's stock is *at the moment each is applied*, regardless of
+		// order. The legacy `quantity` (absolute) key is still accepted so a rolling
+		// upgrade across multisite-stock peers doesn't break mid-rollout.
+		$has_delta = isset( $data['delta'] ) && is_numeric( $data['delta'] );
+		$has_qty   = isset( $data['quantity'] ) && is_numeric( $data['quantity'] );
+		if ( ! $has_delta && ! $has_qty ) {
+			return new WP_REST_Response( array( 'error' => __( 'Missing quantity or delta.', 'sheetsync-for-woocommerce' ) ), 400 );
+		}
 
 		$product_id = wc_get_product_id_by_sku( $sku );
 		if ( ! $product_id ) {
 			return new WP_REST_Response( array( 'result' => 'skipped', 'reason' => __( 'SKU not found.', 'sheetsync-for-woocommerce' ) ), 200 );
 		}
 
-		$product = wc_get_product( $product_id );
-		if ( ! $product || ! $product->managing_stock() ) {
-			return new WP_REST_Response( array( 'result' => 'skipped', 'reason' => __( 'Product not managing stock.', 'sheetsync-for-woocommerce' ) ), 200 );
-		}
-
-		set_transient( 'sheetsync_skip_stock_broadcast_' . $product_id, 1, 30 );
-
 		if ( ! defined( 'SHEETSYNC_DOING_REMOTE_STOCK' ) ) {
 			define( 'SHEETSYNC_DOING_REMOTE_STOCK', true );
 		}
 
-		wc_update_product_stock( $product, $qty, 'set' );
+		if ( $has_delta ) {
+			$result = self::apply_stock_delta_atomically( $product_id, (int) $data['delta'] );
+			if ( self::LOCK_BUSY === $result ) {
+				// Another request is applying a delta for this exact product right now.
+				// Signal the sender to retry rather than silently dropping the delta or
+				// applying it unlocked (which would reopen the race this fix closes).
+				return new WP_REST_Response( array( 'error' => __( 'Stock update in progress for this product — retry.', 'sheetsync-for-woocommerce' ) ), 503 );
+			}
+		} else {
+			$result = self::apply_absolute_stock( $product_id, (int) $data['quantity'] );
+		}
+
+		if ( null === $result ) {
+			return new WP_REST_Response( array( 'result' => 'skipped', 'reason' => __( 'Product not managing stock.', 'sheetsync-for-woocommerce' ) ), 200 );
+		}
+
+		set_transient( 'sheetsync_skip_stock_broadcast_' . $product_id, 1, 30 );
 
 		return new WP_REST_Response(
 			array(
 				'result'     => 'updated',
 				'product_id' => $product_id,
 				'sku'        => $sku,
-				'quantity'   => $qty,
+				'quantity'   => $result,
 			),
 			200
 		);
+	}
+
+	/**
+	 * Apply a relative stock delta atomically: a MySQL named lock (`GET_LOCK`) serializes
+	 * concurrent requests for the *same product on this site* so the read-current →
+	 * add-delta → write sequence can't lose an update to another near-simultaneous
+	 * incoming webhook call. The actual mutation still goes through WooCommerce's own
+	 * `wc_update_product_stock()` so hooks, cache invalidation, and HPOS lookup tables
+	 * stay correctly in sync — only the read/apply step is bypassed for concurrency.
+	 *
+	 * @return int|null New stock quantity, or null if the product doesn't manage stock.
+	 */
+	private static function apply_stock_delta_atomically( int $product_id, int $delta ): ?int {
+		global $wpdb;
+
+		$lock_name = 'sheetsync_stock_' . $product_id;
+		$got_lock  = (bool) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 5)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+
+		if ( ! $got_lock ) {
+			return self::LOCK_BUSY;
+		}
+
+		try {
+			clean_post_cache( $product_id );
+			wc_delete_product_transients( $product_id );
+			$product = wc_get_product( $product_id );
+			if ( ! $product || ! $product->managing_stock() ) {
+				return null;
+			}
+			$new_qty = max( 0, (int) $product->get_stock_quantity() + $delta );
+			wc_update_product_stock( $product, $new_qty, 'set' );
+			return $new_qty;
+		} finally {
+			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		}
+	}
+
+	/**
+	 * Legacy absolute-quantity path, kept only for a rolling upgrade where the sending
+	 * peer hasn't updated yet. Not delta-safe against concurrent senders by design — it's
+	 * exactly the pre-fix behavior — but only ever reached for a legacy sender payload.
+	 */
+	private static function apply_absolute_stock( int $product_id, int $qty ): ?int {
+		$product = wc_get_product( $product_id );
+		if ( ! $product || ! $product->managing_stock() ) {
+			return null;
+		}
+		$qty = max( 0, $qty );
+		wc_update_product_stock( $product, $qty, 'set' );
+		return $qty;
 	}
 
 	private static function verify_signature( string $raw, string $sig, string $secret, WP_REST_Request $request ): bool {
