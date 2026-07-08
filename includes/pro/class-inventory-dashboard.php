@@ -223,7 +223,8 @@ class SheetSync_Inventory_Dashboard {
                 $categories = wp_get_post_terms( $parent_id, 'product_cat', array( 'fields' => 'names' ) );
             }
         }
-        $cat_string = is_array( $categories ) ? implode( ', ', $categories ) : '';
+        $cat_list   = is_array( $categories ) ? $categories : array();
+        $cat_string = implode( ', ', $cat_list );
 
         $display_price = (float) $product->get_price();
         if ( $display_price <= 0 ) {
@@ -236,6 +237,10 @@ class SheetSync_Inventory_Dashboard {
             'sku'              => $product->get_sku(),
             'name'             => $product->get_name(),
             'category'         => $cat_string,
+            // FIX Minor: keep the authoritative array alongside the joined display string —
+            // get_category_breakdown() used to re-split $cat_string on ", ", which would
+            // mis-split a category literally named e.g. "Home, Garden" into two categories.
+            'category_list'    => $cat_list,
             'price'            => $display_price,
             'sale_price'       => (float) $product->get_sale_price(),
             'stock_qty'        => $manage_stock ? (int) $stock_qty : 'N/A',
@@ -319,7 +324,15 @@ class SheetSync_Inventory_Dashboard {
         $cats = array();
 
         foreach ( $products as $p ) {
-            $cat_list = ! empty( $p['category'] ) ? explode( ', ', $p['category'] ) : array( 'Uncategorized' );
+            // FIX Minor: use the authoritative array when present rather than re-splitting
+            // the display string, which would mis-split a category literally containing
+            // ", " in its name. Falls back to the old split for any row built without it.
+            $cat_list = ! empty( $p['category_list'] ) && is_array( $p['category_list'] )
+                ? $p['category_list']
+                : ( ! empty( $p['category'] ) ? explode( ', ', $p['category'] ) : array( 'Uncategorized' ) );
+            if ( empty( $cat_list ) ) {
+                $cat_list = array( 'Uncategorized' );
+            }
             foreach ( $cat_list as $cat ) {
                 $cat = trim( $cat );
                 if ( ! isset( $cats[ $cat ] ) ) {
@@ -601,7 +614,15 @@ class SheetSync_Inventory_Dashboard {
                     $out_of_stock[] = $row;
                 }
 
-                $cat_list = ! empty( $row['category'] ) ? explode( ', ', (string) $row['category'] ) : array( 'Uncategorized' );
+                // FIX Minor: use the authoritative array (see build_inventory_row()) instead
+                // of re-splitting the display string, which mis-splits a category literally
+                // containing ", " in its name.
+                $cat_list = ! empty( $row['category_list'] ) && is_array( $row['category_list'] )
+                    ? $row['category_list']
+                    : ( ! empty( $row['category'] ) ? explode( ', ', (string) $row['category'] ) : array( 'Uncategorized' ) );
+                if ( empty( $cat_list ) ) {
+                    $cat_list = array( 'Uncategorized' );
+                }
                 foreach ( $cat_list as $cat ) {
                     $cat = trim( $cat );
                     if ( ! isset( $categories[ $cat ] ) ) {

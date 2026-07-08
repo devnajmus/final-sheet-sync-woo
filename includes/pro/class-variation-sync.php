@@ -660,10 +660,30 @@ class SheetSync_Variation_Sync {
 					$stock_rejected = true;
 					unset( $data['_stock'] );
 				} else {
-					$variation->set_manage_stock( true );
-					$variation->set_stock_quantity( (int) $data['_stock'] );
-					if ( ! isset( $maps['_stock_status'] ) ) {
-						$variation->set_stock_status( (int) $data['_stock'] > 0 ? 'instock' : 'outofstock' );
+					// FIX Minor: price fields a few lines above guard with is_numeric()
+					// before applying; stock didn't, so a malformed cell ("N/A", a stray
+					// space, a formula error) silently cast to 0 via (int) and zeroed the
+					// variation's stock with no error logged.
+					$raw_stock = trim( (string) $data['_stock'] );
+					if ( is_numeric( $raw_stock ) ) {
+						$variation->set_manage_stock( true );
+						$variation->set_stock_quantity( (int) $raw_stock );
+						if ( ! isset( $maps['_stock_status'] ) ) {
+							$variation->set_stock_status( (int) $raw_stock > 0 ? 'instock' : 'outofstock' );
+						}
+					} else {
+						SheetSync_Logger::log(
+							$conn_id > 0 ? $conn_id : null,
+							'import',
+							'partial',
+							0,
+							1,
+							sprintf(
+								'SheetSync: ignored non-numeric stock value "%1$s" for variation (SKU: %2$s).',
+								$raw_stock,
+								sanitize_text_field( $data['_sku'] ?? '' ) ?: '—'
+							)
+						);
 					}
 				}
 			}

@@ -35,24 +35,21 @@ class SheetSync_Sync_State_Repository {
 		return $row;
 	}
 
+	/**
+	 * FIX Minor: this used to SELECT then INSERT — a textbook TOCTOU gap where two
+	 * concurrent first-time callers could both pass the SELECT check and race the INSERT.
+	 * Benign as written (connection_id is the table's PRIMARY KEY, so the loser's insert
+	 * just failed silently with no corruption), but INSERT IGNORE makes it atomic outright
+	 * instead of relying on that side effect.
+	 */
 	public function ensure_row( int $connection_id ): void {
 		global $wpdb;
-		$exists = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 			$wpdb->prepare(
-				"SELECT connection_id FROM {$this->table} WHERE connection_id = %d",
-				$connection_id
+				"INSERT IGNORE INTO {$this->table} (connection_id, status) VALUES (%d, %s)",
+				$connection_id,
+				'idle'
 			)
-		);
-		if ( $exists ) {
-			return;
-		}
-		$wpdb->insert( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
-			$this->table,
-			array(
-				'connection_id' => $connection_id,
-				'status'        => 'idle',
-			),
-			array( '%d', '%s' )
 		);
 	}
 
