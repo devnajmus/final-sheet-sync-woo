@@ -41,10 +41,6 @@ class SheetSync_Pro_Remote_Stock_REST {
 	 * Apply SKU stock quantity from a trusted remote site (HMAC-signed JSON body).
 	 */
 	public static function handle_remote_stock( WP_REST_Request $request ): WP_REST_Response {
-		if ( ! self::check_rate_limit() ) {
-			return new WP_REST_Response( array( 'error' => __( 'Rate limit exceeded.', 'sheetsync-for-woocommerce' ) ), 429 );
-		}
-
 		if ( ! function_exists( 'sheetsync_is_pro' ) || ! sheetsync_is_pro() ) {
 			return new WP_REST_Response( array( 'error' => __( 'Pro license required.', 'sheetsync-for-woocommerce' ) ), 403 );
 		}
@@ -58,6 +54,15 @@ class SheetSync_Pro_Remote_Stock_REST {
 		$sig = trim( (string) $request->get_header( 'X-SheetSync-Remote-Signature' ) );
 		if ( '' === $sig || ! self::verify_signature( $raw, $sig, $incoming_secret, $request ) ) {
 			return new WP_REST_Response( array( 'error' => __( 'Unauthorized.', 'sheetsync-for-woocommerce' ) ), 401 );
+		}
+
+		// FIX Security: the rate-limit bucket used to be consumed before signature
+		// verification, so an unauthenticated caller could exhaust the shared per-IP bucket
+		// and DoS a legitimate caller sharing that IP. Checking it only after a valid HMAC
+		// signature means the budget is spent solely by authenticated traffic — exactly the
+		// traffic it's meant to throttle.
+		if ( ! self::check_rate_limit() ) {
+			return new WP_REST_Response( array( 'error' => __( 'Rate limit exceeded.', 'sheetsync-for-woocommerce' ) ), 429 );
 		}
 
 		$data = json_decode( $raw, true );
