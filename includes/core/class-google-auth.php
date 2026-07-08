@@ -30,12 +30,18 @@ class SheetSync_Google_Auth {
             return self::$access_token;
         }
 
-        // Check transient cache
-        $cached = get_transient( 'sheetsync_access_token' );
-        if ( $cached ) {
-            self::$access_token  = $cached;
-            self::$token_expires = (int) get_transient( 'sheetsync_token_expires' );
-            return self::$access_token;
+        // Check transient cache. FIX Security: the token itself is encrypted at rest —
+        // this is a live bearer credential for up to ~1 hour, and everything else sensitive
+        // in this class (service-account JSON, refresh token) is already encrypted before
+        // being persisted; the access token was the one exception.
+        $cached_enc = get_transient( 'sheetsync_access_token' );
+        if ( $cached_enc ) {
+            $cached = SheetSync_Encryptor::decrypt( (string) $cached_enc );
+            if ( $cached ) {
+                self::$access_token  = $cached;
+                self::$token_expires = (int) get_transient( 'sheetsync_token_expires' );
+                return self::$access_token;
+            }
         }
 
         // Generate new token
@@ -45,8 +51,8 @@ class SheetSync_Google_Auth {
         self::$access_token  = $token_data['access_token'];
         self::$token_expires = time() + (int) $token_data['expires_in'];
 
-        // Cache it
-        set_transient( 'sheetsync_access_token',   self::$access_token,  (int) $token_data['expires_in'] - 60 );
+        // Cache it (encrypted)
+        set_transient( 'sheetsync_access_token',   SheetSync_Encryptor::encrypt( self::$access_token ), (int) $token_data['expires_in'] - 60 );
         set_transient( 'sheetsync_token_expires',  self::$token_expires, (int) $token_data['expires_in'] - 60 );
 
         return self::$access_token;

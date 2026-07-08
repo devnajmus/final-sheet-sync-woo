@@ -178,7 +178,10 @@ class SheetSync_Google_OAuth {
 
         self::$access_token  = (string) $body['access_token'];
         self::$token_expires = time() + (int) ( $body['expires_in'] ?? 3600 );
-        set_transient( 'sheetsync_oauth_access_token', self::$access_token, (int) ( $body['expires_in'] ?? 3600 ) - 60 );
+        // FIX Security: encrypt the cached access token at rest, matching the refresh
+        // token/client secret handling in this same class — it's a live bearer credential
+        // for up to ~1 hour and was the one thing here still stored in plaintext.
+        set_transient( 'sheetsync_oauth_access_token', SheetSync_Encryptor::encrypt( self::$access_token ), (int) ( $body['expires_in'] ?? 3600 ) - 60 );
 
         $email = self::fetch_user_email( self::$access_token );
         if ( $email !== '' ) {
@@ -232,10 +235,13 @@ class SheetSync_Google_OAuth {
             return self::$access_token;
         }
 
-        $cached = get_transient( 'sheetsync_oauth_access_token' );
-        if ( is_string( $cached ) && $cached !== '' ) {
-            self::$access_token = $cached;
-            return $cached;
+        $cached_enc = get_transient( 'sheetsync_oauth_access_token' );
+        if ( is_string( $cached_enc ) && $cached_enc !== '' ) {
+            $cached = SheetSync_Encryptor::decrypt( $cached_enc );
+            if ( $cached !== '' ) {
+                self::$access_token = $cached;
+                return $cached;
+            }
         }
 
         $refresh = self::get_refresh_token();
@@ -283,7 +289,7 @@ class SheetSync_Google_OAuth {
 
         self::$access_token  = (string) $body['access_token'];
         self::$token_expires = time() + (int) ( $body['expires_in'] ?? 3600 );
-        set_transient( 'sheetsync_oauth_access_token', self::$access_token, (int) ( $body['expires_in'] ?? 3600 ) - 60 );
+        set_transient( 'sheetsync_oauth_access_token', SheetSync_Encryptor::encrypt( self::$access_token ), (int) ( $body['expires_in'] ?? 3600 ) - 60 );
 
         return self::$access_token;
     }
