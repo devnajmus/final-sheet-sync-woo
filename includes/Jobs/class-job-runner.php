@@ -53,7 +53,22 @@ class SheetSync_Job_Runner {
 		$lock_ttl = function_exists( 'sheetsync_lock_ttl_for_job' )
 			? sheetsync_lock_ttl_for_job( $job )
 			: 300;
-		$this->state->extend_lock( (int) $job->connection_id, $lock_ttl, $job_id );
+		if ( ! $this->state->extend_lock( (int) $job->connection_id, $lock_ttl, $job_id ) ) {
+			// This job no longer owns the connection's lock (its TTL lapsed and a newer
+			// run took over) — stop immediately instead of writing alongside that run.
+			$this->jobs->cancel( $job_id );
+			SheetSync_Logger::log(
+				(int) $job->connection_id,
+				'job',
+				'error',
+				0,
+				0,
+				__( 'Job cancelled — connection lock was reassigned to a newer sync run.', 'sheetsync-for-woocommerce' ),
+				1,
+				$job_id
+			);
+			return;
+		}
 
 		$settings   = $this->state->get_settings( (int) $job->connection_id );
 		$deadline   = function_exists( 'sheetsync_job_tick_deadline' )
@@ -106,6 +121,9 @@ class SheetSync_Job_Runner {
 				$job    = $this->jobs->get( $job_id ) ?: $job;
 				$result = ( new SheetSync_Pull_From_Sheet_Service() )->process_batch( $job, $conn, $pull_size, $deadline );
 				$this->jobs->increment_stats( $job_id, $result['processed'], $result['skipped'], $result['errors'] );
+				if ( (int) ( $result['processed'] ?? 0 ) > 0 ) {
+					$this->jobs->reset_attempts( $job_id );
+				}
 				if ( ! empty( $result['advance'] ) ) {
 					$this->jobs->advance_cursor_offset(
 						$job_id,
@@ -162,7 +180,20 @@ class SheetSync_Job_Runner {
 				while ( time() < $deadline && $loops < $max_loops ) {
 					++$loops;
 					if ( $loops > 1 ) {
-						$this->state->extend_lock( (int) $job->connection_id, $lock_ttl, $job_id );
+						if ( ! $this->state->extend_lock( (int) $job->connection_id, $lock_ttl, $job_id ) ) {
+							$this->jobs->cancel( $job_id );
+							SheetSync_Logger::log(
+								(int) $job->connection_id,
+								'job',
+								'error',
+								0,
+								0,
+								__( 'Job cancelled mid-batch — connection lock was reassigned to a newer sync run.', 'sheetsync-for-woocommerce' ),
+								1,
+								$job_id
+							);
+							return;
+						}
 					}
 					$job = $this->jobs->get( $job_id );
 					if ( ! $job || 'push' !== $job->phase || 'cancelled' === (string) $job->status ) {
@@ -226,6 +257,9 @@ class SheetSync_Job_Runner {
 						(int) ( $result['skipped'] ?? 0 ),
 						(int) ( $result['errors'] ?? 0 )
 					);
+					if ( (int) ( $result['processed'] ?? 0 ) > 0 ) {
+						$this->jobs->reset_attempts( $job_id );
+					}
 					if ( empty( $result['done'] ) ) {
 						sheetsync_schedule_job_action( $job_id, 'sheetsync_run_job', 2 );
 						return;
@@ -243,6 +277,9 @@ class SheetSync_Job_Runner {
 				$order_batch = max( 10, min( 100, (int) ( $settings['push_batch_size'] ?? 50 ) ) );
 				$result      = ( new SheetSync_Order_Push_Service() )->process_batch( $job, $conn, $order_batch, $deadline );
 				$this->jobs->increment_stats( $job_id, $result['processed'], $result['skipped'], $result['errors'] );
+				if ( (int) ( $result['processed'] ?? 0 ) > 0 ) {
+					$this->jobs->reset_attempts( $job_id );
+				}
 				if ( empty( $result['done'] ) ) {
 					sheetsync_schedule_job_action( $job_id, 'sheetsync_batch_push', 5 );
 					return;

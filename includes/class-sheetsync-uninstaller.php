@@ -26,7 +26,17 @@ class SheetSync_Uninstaller {
 			$wpdb->prefix . 'sheetsync_media_queue',
 			$wpdb->prefix . 'sheetsync_failed_ops',
 			$wpdb->prefix . 'sheetsync_audit_log',
+			$wpdb->prefix . 'sheetsync_rate_limits',
 		);
+
+		// FIX C-4: stop the recurring Action Scheduler jobs before dropping the tables
+		// they read from — otherwise they keep firing as no-ops forever (AS reschedules
+		// purely from its own stored schedule, regardless of whether the hook still exists).
+		if ( function_exists( 'as_unschedule_all_actions' ) ) {
+			as_unschedule_all_actions( 'sheetsync_job_watchdog', array(), 'sheetsync' );
+			as_unschedule_all_actions( 'sheetsync_reconcile_product_maps', array(), 'sheetsync' );
+			as_unschedule_all_actions( 'sheetsync_archive_logs', array(), 'sheetsync' );
+		}
 
 		foreach ( $tables as $table ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.SchemaChange,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
@@ -78,7 +88,7 @@ class SheetSync_Uninstaller {
 				 OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s
 				 OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s
 				 OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s
-				 OR option_name LIKE %s OR option_name LIKE %s",
+				 OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s",
 				$wpdb->esc_like( '_transient_sheetsync_' ) . '%',
 				$wpdb->esc_like( '_transient_timeout_sheetsync_' ) . '%',
 				$wpdb->esc_like( 'sheetsync_dismissed_' ) . '%',
@@ -95,7 +105,11 @@ class SheetSync_Uninstaller {
 				$wpdb->esc_like( 'sheetsync_webhook_verified_' ) . '%',
 				$wpdb->esc_like( 'sheetsync_webhook_secret_' ) . '%',
 				$wpdb->esc_like( 'sheetsync_auto_sync_' ) . '%',
-				$wpdb->esc_like( 'sheetsync_dashboard_' ) . '%'
+				$wpdb->esc_like( 'sheetsync_dashboard_' ) . '%',
+				// FIX Minor-10: legacy per-connection hash options weren't covered by any
+				// prior pattern here and were left permanently orphaned after uninstall.
+				$wpdb->esc_like( 'sheetsync_row_hashes_' ) . '%',
+				$wpdb->esc_like( 'sheetsync_legacy_hashes_migrated_' ) . '%'
 			)
 		);
 

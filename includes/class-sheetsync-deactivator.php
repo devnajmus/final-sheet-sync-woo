@@ -17,6 +17,16 @@ class SheetSync_Deactivator {
         }
         wp_clear_scheduled_hook( 'sheetsync_email_report' );
 
+        // FIX C-4: Action Scheduler reschedules a recurring action purely from its own
+        // stored schedule — it does not check whether a callback is still registered for
+        // the hook. Without this, the job watchdog, product-map reconciliation, and log
+        // archiver keep firing as silent no-ops forever after deactivation.
+        if ( function_exists( 'as_unschedule_all_actions' ) ) {
+            as_unschedule_all_actions( 'sheetsync_job_watchdog', array(), 'sheetsync' );
+            as_unschedule_all_actions( 'sheetsync_reconcile_product_maps', array(), 'sheetsync' );
+            as_unschedule_all_actions( 'sheetsync_archive_logs', array(), 'sheetsync' );
+        }
+
         // FIX M-7: Delete transients explicitly using the WP API instead of a
         // LIKE query. The LIKE pattern requires a full wp_options table scan which
         // is slow on large sites and violates PHPCS direct-query rules.
