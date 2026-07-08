@@ -925,31 +925,9 @@ class SheetSync_Bulk_Processor {
         return SheetSync_Field_Mapper::ensure_export_maps( $maps );
     }
 
-    /**
-     * @deprecated Use export_connection_batch_to_sheet()
-     */
-    public static function export_connection_page_to_sheet( int $connection_id, int $page, int $per_page = 50 ): array {
-        $conn = SheetSync_Sync_Engine::get_connection( $connection_id );
-        $start_row = $conn ? (int) $conn->header_row + 1 + ( ( max( 1, $page ) - 1 ) * $per_page ) : 2;
-        $cursor    = SheetSync_Export_Order::normalize_cursor( array() );
-        if ( $page > 1 && class_exists( 'SheetSync_Export_Order', false ) ) {
-            $prior = SheetSync_Export_Order::get_next_export_ids(
-                $connection_id,
-                SheetSync_Export_Order::normalize_cursor( array() ),
-                ( $page - 1 ) * $per_page
-            );
-            if ( ! empty( $prior['ids'] ) ) {
-                $cursor = $prior['cursor'];
-            }
-        }
-        $result = self::export_connection_batch_to_sheet( $connection_id, $cursor, $per_page, $start_row );
-        return array(
-            'success'   => $result['success'],
-            'processed' => $result['processed'],
-            'errors'    => $result['errors'],
-            'has_more'  => $result['has_more'],
-        );
-    }
+    // FIX Dead-code: export_connection_page_to_sheet() had zero callers anywhere in the
+    // plugin (verified) — its documented replacement, export_connection_batch_to_sheet(),
+    // is what's actually used. Removed rather than left as an unreachable deprecated alias.
 
     /**
      * Begin a full catalog export: expand grid + write headers. Does NOT clear the sheet or maps

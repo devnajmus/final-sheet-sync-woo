@@ -459,26 +459,9 @@ class SheetSync_Google_Auth {
         throw new RuntimeException( esc_html__( 'Google API quota exceeded. Please wait a moment and try again.', 'sheetsync-for-woocommerce' ) );
     }
 
-    /**
-     * Parse a WP_HTTP response and throw on error.
-     */
-    private static function parse_response( $response ): array {
-        // FIX Line 262: esc_html() applied to WP_Error message before throwing.
-        if ( is_wp_error( $response ) ) {
-            throw new RuntimeException( esc_html( $response->get_error_message() ) );
-        }
-
-        $code = wp_remote_retrieve_response_code( $response );
-        $body = json_decode( wp_remote_retrieve_body( $response ), true );
-
-        // FIX Line 270: esc_html() applied to API error message before throwing.
-        if ( $code < 200 || $code >= 300 ) {
-            $msg = $body['error']['message'] ?? "API error (HTTP {$code})";
-            throw new RuntimeException( esc_html( $msg ) );
-        }
-
-        return $body ?? [];
-    }
+    // FIX Dead-code: parse_response() had zero callers — every API method routes through
+    // api_request_with_retry() instead, which duplicates this same error-parsing logic
+    // inline.
 
     /**
      * URL-safe base64 encode (RFC 4648).

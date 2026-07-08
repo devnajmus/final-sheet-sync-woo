@@ -136,15 +136,9 @@ class SheetSync_Encryptor {
         return $decrypted !== false ? $decrypted : '';
     }
 
-    /**
-     * Check if a string looks like it's already encrypted by us (either format).
-     */
-    public static function is_encrypted( string $data ): bool {
-        if ( empty( $data ) ) return false;
-        // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- used to detect AES-256 ciphertext, not obfuscation
-        $decoded = base64_decode( $data, true );
-        return $decoded !== false && strlen( $decoded ) > 16;
-    }
+    // FIX Dead-code: is_encrypted() was a weak length-based heuristic (base64-decoded
+    // length > 16 bytes is also true for lots of non-encrypted base64) with zero callers
+    // anywhere in the plugin — removed rather than wired in.
 }
 
 endif; // class_exists SheetSync_Encryptor

@@ -1271,28 +1271,8 @@ class SheetSync_Sheets_Client {
         SheetSync_Google_Auth::api_post( $url, array( 'requests' => $requests ) );
     }
 
-    /**
-     * Find the row number (1-based) where a column contains a specific value.
-     * Returns 0 if not found.
-     */
-    public function find_row_by_value(
-        string $spreadsheet_id,
-        string $sheet_name,
-        string $column,
-        string $value,
-        int    $header_rows = 1
-    ): int {
-        $range    = $sheet_name . '!' . $column . ':' . $column;
-        $col_data = $this->get_rows( $spreadsheet_id, $range );
-
-        foreach ( $col_data as $i => $row ) {
-            if ( $i < $header_rows ) continue;
-            if ( ( $row[0] ?? '' ) === $value ) {
-                return $i + 1; // 1-based
-            }
-        }
-        return 0;
-    }
+    // FIX Dead-code: find_row_by_value() had zero callers anywhere in the plugin — removed
+    // rather than left as an unreachable O(rows) linear scan.
 
     /**
      * Enable header filters + dropdowns on key columns so users can find products in large sheets.

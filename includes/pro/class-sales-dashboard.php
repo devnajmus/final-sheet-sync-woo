@@ -1559,13 +1559,8 @@ class SheetSync_Sales_Dashboard {
         return $keys;
     }
 
-    /**
-     * @deprecated Use get_customer_keys_before().
-     * @return array<string, true>
-     */
-    private function get_customer_emails_before( string $before ): array {
-        return $this->get_customer_keys_before( $before );
-    }
+    // FIX Dead-code: get_customer_emails_before() was a @deprecated wrapper around
+    // get_customer_keys_before() with zero callers anywhere in the plugin — removed.
 
     /**
      * @param int[] $order_ids
