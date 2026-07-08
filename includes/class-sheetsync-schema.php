@@ -11,7 +11,7 @@ if ( ! class_exists( 'SheetSync_Schema' ) ) :
 
 class SheetSync_Schema {
 
-	public const DB_VERSION = '2.1.3';
+	public const DB_VERSION = '2.1.4';
 
 	/**
 	 * Run all migrations (activation + plugins_loaded upgrade).
@@ -294,6 +294,15 @@ class SheetSync_Schema {
 			$installed = '2.1.3';
 		}
 
+		if ( version_compare( $installed, '2.1.4', '<' ) ) {
+			// FIX Major/M-20: the watchdog's "all active jobs" query filters status alone
+			// (no connection_id), which the existing connection_status composite index can't
+			// serve since connection_id is its leading column — this degraded to a full
+			// table scan as sync_jobs grew. Run every 120s by the watchdog, so it matters.
+			self::maybe_add_job_status_index();
+			$installed = '2.1.4';
+		}
+
 		if ( $installed !== (string) get_option( 'sheetsync_schema_version', '' ) ) {
 			update_option( 'sheetsync_schema_version', self::DB_VERSION, false );
 		}
@@ -411,6 +420,29 @@ class SheetSync_Schema {
 		if ( ! $has_created_at ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			$wpdb->query( "ALTER TABLE `{$logs_table}` ADD KEY created_at (created_at)" );
+		}
+	}
+
+	/**
+	 * Add a status-led index for the watchdog's connection-agnostic "all active jobs" scan
+	 * (idempotent).
+	 */
+	private static function maybe_add_job_status_index(): void {
+		global $wpdb;
+
+		$jobs_table = $wpdb->prefix . 'sheetsync_sync_jobs';
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$job_indexes = $wpdb->get_results( "SHOW INDEX FROM `{$jobs_table}`" );
+		$has_status_updated = false;
+		foreach ( (array) $job_indexes as $idx ) {
+			if ( 'status_updated' === (string) ( $idx->Key_name ?? '' ) ) {
+				$has_status_updated = true;
+				break;
+			}
+		}
+		if ( ! $has_status_updated ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->query( "ALTER TABLE `{$jobs_table}` ADD KEY status_updated (status, updated_at)" );
 		}
 	}
 

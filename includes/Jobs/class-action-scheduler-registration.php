@@ -46,6 +46,11 @@ class SheetSync_Action_Scheduler_Registration {
 		if ( function_exists( 'sheetsync_archive_old_logs' ) ) {
 			sheetsync_archive_old_logs();
 		}
+		// FIX Performance: piggyback the sync_jobs retention pass on the same daily cron —
+		// sheetsync_sync_jobs had no purge mechanism at all before this.
+		if ( function_exists( 'sheetsync_purge_old_sync_jobs' ) ) {
+			sheetsync_purge_old_sync_jobs();
+		}
 	}
 
 	public function run_job( int $job_id ): void {

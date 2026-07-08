@@ -18,6 +18,34 @@ class SheetSync_Job_Repository {
 	}
 
 	/**
+	 * FIX Performance/M-20: sync_jobs had no purge/retention mechanism — every sync creates
+	 * a row and, unlike sheetsync_logs (see SheetSync_Logger::archive_old_logs()) or
+	 * sheetsync_failed_ops (see SheetSync_Failed_Ops_Repository::purge_older_than()),
+	 * nothing ever removed old completed/failed/cancelled rows, so the table grew unbounded
+	 * on an active install running frequent scheduled syncs. Called daily alongside log
+	 * archiving; bounded per call (like the log archiver) so a large backlog is worked off
+	 * incrementally instead of one huge DELETE.
+	 */
+	public function purge_finished_jobs( int $retention_days = 90 ): int {
+		global $wpdb;
+		if ( $retention_days < 1 ) {
+			return 0;
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$this->table}
+				 WHERE status IN ('completed','failed','cancelled')
+				 AND finished_at IS NOT NULL
+				 AND finished_at < DATE_SUB(NOW(), INTERVAL %d DAY)
+				 LIMIT 5000",
+				$retention_days
+			)
+		);
+		return is_int( $deleted ) ? $deleted : 0;
+	}
+
+	/**
 	 * @param array<string, mixed> $data
 	 */
 	public function create( array $data ): int {

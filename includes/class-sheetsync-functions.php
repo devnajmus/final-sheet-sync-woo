@@ -1276,6 +1276,22 @@ if ( ! function_exists( 'sheetsync_archive_old_logs' ) ) {
 	}
 }
 
+if ( ! function_exists( 'sheetsync_purge_old_sync_jobs' ) ) {
+	/**
+	 * FIX Performance: retention pass for sheetsync_sync_jobs — see
+	 * SheetSync_Job_Repository::purge_finished_jobs() for why this exists.
+	 *
+	 * @return int Rows deleted.
+	 */
+	function sheetsync_purge_old_sync_jobs(): int {
+		if ( ! class_exists( 'SheetSync_Job_Repository', false ) ) {
+			return 0;
+		}
+		$days = max( 1, (int) apply_filters( 'sheetsync_sync_jobs_retention_days', 90 ) );
+		return ( new SheetSync_Job_Repository() )->purge_finished_jobs( $days );
+	}
+}
+
 if ( ! function_exists( 'sheetsync_legacy_two_way_full_push' ) ) {
 	function sheetsync_legacy_two_way_full_push(): bool {
 		return (bool) get_option( 'sheetsync_legacy_two_way_full_push', false );
